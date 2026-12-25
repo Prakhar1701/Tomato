@@ -1,3 +1,10 @@
+app:
+  jwt:
+    issuer: https://tomato.local
+    audience: tomato-api
+    ttl-seconds: 3600
+    secret-base64: ${JWT_SECRET_BASE64}
+
 spring:
   application:
     name: Tomato
