@@ -10,9 +10,11 @@ Spring Boot backend for order dispatch and live tracking, built incrementally ag
 - Request validation and consistent JSON errors.
 - Flag-controlled evaluator actor provisioning, with rider capacity and initial coordinates persisted.
 - Operator-only admin provisioning command.
+- Customer order creation with PostgreSQL-enforced idempotency.
 - OpenAPI JSON at `/v3/api-docs` and Swagger UI through `/docs`.
 
-Order APIs, payments, live location ingestion, asynchronous dispatch, tracking and AI support are subsequent milestones.
+Order retrieval and status transitions, payments, live location ingestion, asynchronous dispatch, tracking and AI
+support are subsequent milestones.
 
 ## Local setup
 
@@ -100,6 +102,65 @@ This example shows entry shapes; array lengths match the requested counts. Count
 one, and latitude and longitude must be valid geographic coordinates. Initial rider coordinates are seed data; live ping
 ingestion is a later milestone.
 
+## Order creation and idempotency
+
+`POST /api/orders` requires a CUSTOMER JWT and an `Idempotency-Key` header containing 1 to 128 characters and at least
+one non-whitespace character. The customer ID is always taken from the JWT.
+
+The brief specifies the endpoint, header and required response fields but does not specify the creation request body.
+This implementation defines the following body:
+
+```json
+{
+  "restaurant_id": "<restaurant UUID returned by the evaluator hook>",
+  "total": 250.00,
+  "delivery": {
+    "lat": 28.6200,
+    "lng": 77.2100
+  }
+}
+```
+
+`total` is a mock checkout amount in major currency units. It must be positive, fit ten integer digits and have at most
+two decimal places. It is stored as PostgreSQL `NUMERIC(12,2)`. Coordinates must be valid latitude and longitude. The
+restaurant profile must exist.
+
+Creation returns `201` with these fields, without a response wrapper:
+
+```json
+{
+  "id": "<order UUID>",
+  "status": "PLACED",
+  "total": 250.00
+}
+```
+
+Idempotency behavior:
+
+| Request                                | Result                                           |
+|----------------------------------------|--------------------------------------------------|
+| New customer/key pair                  | Create one order and return `201`                |
+| Same customer/key and equivalent input | Return the original creation response with `201` |
+| Same customer/key and different input  | Return `409` with `IDEMPOTENCY_CONFLICT`         |
+| Different customers using the same key | Independent orders                               |
+| Same customer using another key        | Another order                                    |
+| Rejected creation                      | No order or key reservation is stored            |
+
+JSON property order and whitespace are ignored. Equivalent decimal representations such as `250`, `250.0` and `250.00`
+have the same fingerprint. The fingerprint covers the restaurant ID, total and delivery coordinates. Keys are scoped to
+customers and retained with their orders, without an expiry in this implementation.
+
+PostgreSQL's unique constraint on `(customer_id, idempotency_key)` and `INSERT ... ON CONFLICT DO NOTHING` enforce
+uniqueness across concurrent requests and application instances. The following read runs in `READ COMMITTED` isolation
+and retrieves the committed winner. A preliminary lookup is only a retry optimization.
+
+POST retries replay the original creation response, including `status: PLACED`, even if the stored order later changes
+state. Order retrieval will expose current state in the next checkpoint. The order starts at `PLACED`; payment
+processing, status transitions and dispatch are subsequent checkpoints.
+
+The two parallel-request integration checks use committed fixtures, a start barrier, separate HTTP requests and database
+transactions, and clean up their own fixture data afterward.
+
 ## Admin provisioning
 
 In a private operator terminal with the same database and signing-key environment, create an admin and obtain its JWT:
@@ -118,10 +179,11 @@ runner rejects HTTP server mode.
 
 ## Existing protected endpoints
 
-| Endpoint                    | Authorization                |
-|-----------------------------|------------------------------|
-| `GET /api/auth/me`          | Any valid actor JWT          |
-| `GET /api/actors/{actorId}` | The actor itself or an admin |
+| Endpoint                    | Authorization                    |
+|-----------------------------|----------------------------------|
+| `POST /api/orders`          | CUSTOMER JWT and Idempotency-Key |
+| `GET /api/auth/me`          | Any valid actor JWT              |
+| `GET /api/actors/{actorId}` | The actor itself or an admin     |
 
 Errors use the same envelope, including validation field details and a request ID:
 

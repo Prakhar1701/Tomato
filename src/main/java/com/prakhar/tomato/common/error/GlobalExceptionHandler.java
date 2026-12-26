@@ -1,6 +1,8 @@
 package com.prakhar.tomato.common.error;
 
 import com.prakhar.tomato.actor.ActorNotFoundException;
+import com.prakhar.tomato.orders.IdempotencyConflictException;
+import com.prakhar.tomato.restaurants.RestaurantNotFoundException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.core.Ordered;
@@ -10,6 +12,7 @@ import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.core.AuthenticationException;
 import org.springframework.validation.FieldError;
+import org.springframework.validation.method.ParameterErrors;
 import org.springframework.web.ErrorResponse;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
@@ -28,6 +31,17 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(ActorNotFoundException.class)
     ResponseEntity<ApiError> actorMissing(ActorNotFoundException exception) {
         return respond(HttpStatus.NOT_FOUND, ApiError.of("NOT_FOUND", "Actor not found"));
+    }
+
+    @ExceptionHandler(RestaurantNotFoundException.class)
+    ResponseEntity<ApiError> restaurantMissing(RestaurantNotFoundException exception) {
+        return respond(HttpStatus.NOT_FOUND, ApiError.of("NOT_FOUND", "Restaurant not found"));
+    }
+
+    @ExceptionHandler(IdempotencyConflictException.class)
+    ResponseEntity<ApiError> idempotencyConflict(IdempotencyConflictException exception) {
+        return respond(HttpStatus.CONFLICT,
+                ApiError.of("IDEMPOTENCY_CONFLICT", exception.getMessage()));
     }
 
     @ExceptionHandler(AccessDeniedException.class)
@@ -59,11 +73,16 @@ public class GlobalExceptionHandler {
             return unexpected(exception);
         }
         var fields = exception.getParameterValidationResults().stream()
-                .flatMap(result -> result.getResolvableErrors().stream().map(error ->
-                        new ApiError.FieldViolation(
-                                Objects.requireNonNullElse(
-                                        result.getMethodParameter().getParameterName(), "request"),
-                                Objects.requireNonNullElse(error.getDefaultMessage(), "Invalid value"))))
+                .flatMap(result -> {
+                    if (result instanceof ParameterErrors errors) {
+                        return errors.getAllErrors().stream().map(error -> new ApiError.FieldViolation(
+                                error instanceof FieldError field ? field.getField() : "request",
+                                Objects.requireNonNullElse(error.getDefaultMessage(), "Invalid value")));
+                    }
+                    return result.getResolvableErrors().stream().map(error -> new ApiError.FieldViolation(
+                            Objects.requireNonNullElse(result.getMethodParameter().getParameterName(), "request"),
+                            Objects.requireNonNullElse(error.getDefaultMessage(), "Invalid value")));
+                })
                 .toList();
         return respond(HttpStatus.BAD_REQUEST,
                 ApiError.of("VALIDATION_ERROR", "Request validation failed", fields));

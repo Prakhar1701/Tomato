@@ -1,0 +1,82 @@
+package com.prakhar.tomato.orders;
+
+import com.prakhar.tomato.actor.ActorRole;
+import com.prakhar.tomato.actor.ActorService;
+import com.prakhar.tomato.orders.dto.CreateOrderRequest;
+import com.prakhar.tomato.orders.dto.CreateOrderResponse;
+import com.prakhar.tomato.restaurants.RestaurantService;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.math.RoundingMode;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
+import java.util.UUID;
+
+@Service
+public class OrderService {
+    private final OrderRepository orders;
+    private final ActorService actors;
+    private final RestaurantService restaurants;
+
+    public OrderService(OrderRepository orders, ActorService actors, RestaurantService restaurants) {
+        this.orders = orders;
+        this.actors = actors;
+        this.restaurants = restaurants;
+    }
+
+    @PreAuthorize("hasRole('CUSTOMER') and #customerId.toString() == authentication.name")
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public CreateOrderResponse create(UUID customerId, String idempotencyKey, CreateOrderRequest request) {
+        if (actors.getActor(customerId).role() != ActorRole.CUSTOMER) {
+            throw new AccessDeniedException("A customer actor is required");
+        }
+
+        String fingerprint = fingerprint(request);
+        var existing = orders.findByCustomerIdAndIdempotencyKey(customerId, idempotencyKey);
+        if (existing.isPresent()) {
+            return replay(existing.get(), fingerprint);
+        }
+
+        restaurants.requireExists(request.restaurantId());
+
+        orders.insertIfAbsent(
+                UUID.randomUUID(), customerId, request.restaurantId(),
+                request.total().setScale(2, RoundingMode.UNNECESSARY),
+                request.delivery().lat().doubleValue(), request.delivery().lng().doubleValue(),
+                idempotencyKey, fingerprint);
+
+        // A competing INSERT may have won. A separate READ COMMITTED query sees its committed row.
+        Order stored = orders.findByCustomerIdAndIdempotencyKey(customerId, idempotencyKey)
+                .orElseThrow(() -> new IllegalStateException("Order insert did not produce a stored order"));
+        return replay(stored, fingerprint);
+    }
+
+    private CreateOrderResponse replay(Order order, String fingerprint) {
+        if (!order.getRequestFingerprint().equals(fingerprint)) {
+            throw new IdempotencyConflictException();
+        }
+        return CreateOrderResponse.created(order);
+    }
+
+    private String fingerprint(CreateOrderRequest request) {
+        String canonical = String.join("\n",
+                "v1",
+                request.restaurantId().toString(),
+                request.total().setScale(2, RoundingMode.UNNECESSARY).toPlainString(),
+                request.delivery().lat().stripTrailingZeros().toPlainString(),
+                request.delivery().lng().stripTrailingZeros().toPlainString());
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(canonical.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest);
+        } catch (NoSuchAlgorithmException exception) {
+            throw new IllegalStateException("SHA-256 is unavailable", exception);
+        }
+    }
+}
