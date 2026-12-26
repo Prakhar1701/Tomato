@@ -31,3 +31,7 @@ build/
 
 ### VS Code ###
 .vscode/
+
+### Python simulator ###
+__pycache__/
+*.py[cod]
