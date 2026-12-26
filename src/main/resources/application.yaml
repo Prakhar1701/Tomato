@@ -8,6 +8,11 @@ app:
     enabled: ${EVAL_ENABLED:false}
   admin-bootstrap:
     enabled: ${ADMIN_BOOTSTRAP_ENABLED:false}
+  dispatch:
+    worker-enabled: ${DISPATCH_WORKER_ENABLED:true}
+    radius-meters: ${DISPATCH_RADIUS_METERS:5000}
+    poll-delay-ms: 250
+    batch-size: 32
   rider-locations:
     key-prefix: ${RIDER_LOCATION_KEY_PREFIX:tomato:riders}
     cleanup-enabled: ${RIDER_LOCATION_CLEANUP_ENABLED:true}
@@ -21,6 +26,11 @@ app:
 spring:
   application:
     name: Tomato
+
+  task:
+    scheduling:
+      pool:
+        size: 2
 
   datasource:
     url: ${DB_URL:jdbc:postgresql://localhost:5432/tomato}
