@@ -19,6 +19,7 @@ Spring Boot backend for order dispatch and live tracking, built incrementally ag
 - Customer-only live order tracking with Server-Sent Events and an updated delivery ETA.
 - AI support through cloud tool calls, owned order snapshots and operational delay classifications.
 - OpenAPI JSON at `/v3/api-docs` and Swagger UI through `/docs`.
+- API simulator for 200 orders and 100 moving riders, with an opt-in real HTTP integration test.
 
 M1–M7 have local implementations. Deployment and evaluator verification remain.
 
@@ -747,11 +748,11 @@ The service checks order ownership before contacting Groq. The model receives th
 definitions. It must request exactly one registered function with empty arguments. The application binds the
 order and customer IDs itself. Model arguments cannot change identity, choose another order or supply SQL.
 
-| Tool | Behavior |
-|---|---|
-| `get_order_status` | Read an owned order and format its status, assignment and latest available rider position. |
-| `explain_order_delay` | Read the same authorized facts and explain the observed stage, blocker and elapsed stage time. |
-| `unsupported_question` | Return an explicit unsupported-question error for unrelated requests. |
+| Tool                   | Behavior                                                                                       |
+|------------------------|------------------------------------------------------------------------------------------------|
+| `get_order_status`     | Read an owned order and format its status, assignment and latest available rider position.     |
+| `explain_order_delay`  | Read the same authorized facts and explain the observed stage, blocker and elapsed stage time. |
+| `unsupported_question` | Return an explicit unsupported-question error for unrelated requests.                          |
 
 There is one model request per support question. The application executes the selected read-only function,
 reads fresh facts after the provider responds and formats the verified tool result directly as the answer.
@@ -760,18 +761,18 @@ generated response. This keeps all returned order statuses, amounts and operatio
 Only the question and function definitions are sent to Groq. The application does not automatically send order
 IDs, customer IDs, coordinates or database rows to the provider. Question text supplied by the caller is sent.
 
-| Stored evidence | Operational reason |
-|---|---|
-| PLACED with no payment confirmation | `PAYMENT_PENDING` |
-| PLACED with payment confirmed | `RESTAURANT_ACCEPTANCE_PENDING` |
-| ACCEPTED and not READY | `PREPARATION_PENDING` |
-| READY, unassigned, with an unexpired pending offer | `RIDER_ACCEPTANCE_PENDING` |
-| READY and unassigned, with no live offer | `RIDER_ASSIGNMENT_PENDING` |
-| READY and assigned | `PICKUP_PENDING` |
-| PICKED_UP | `DELIVERY_IN_PROGRESS` |
-| Active assignment with no fresh rider position | `RIDER_LOCATION_STALE` |
-| Active assignment with an unavailable location store | `LOCATION_UNAVAILABLE` |
-| DELIVERED or CANCELLED | `COMPLETED` or `CANCELLED` |
+| Stored evidence                                      | Operational reason              |
+|------------------------------------------------------|---------------------------------|
+| PLACED with no payment confirmation                  | `PAYMENT_PENDING`               |
+| PLACED with payment confirmed                        | `RESTAURANT_ACCEPTANCE_PENDING` |
+| ACCEPTED and not READY                               | `PREPARATION_PENDING`           |
+| READY, unassigned, with an unexpired pending offer   | `RIDER_ACCEPTANCE_PENDING`      |
+| READY and unassigned, with no live offer             | `RIDER_ASSIGNMENT_PENDING`      |
+| READY and assigned                                   | `PICKUP_PENDING`                |
+| PICKED_UP                                            | `DELIVERY_IN_PROGRESS`          |
+| Active assignment with no fresh rider position       | `RIDER_LOCATION_STALE`          |
+| Active assignment with an unavailable location store | `LOCATION_UNAVAILABLE`          |
+| DELIVERED or CANCELLED                               | `COMPLETED` or `CANCELLED`      |
 
 Each response includes a machine-readable reason for operations, and a structured application log records
 the order ID, selected tool, reason, stage age and lateness value. Offline and unavailable location conditions
@@ -781,18 +782,18 @@ Orders have no promised delivery deadline. `age_in_status_seconds` measures time
 `lateness` remains UNKNOWN. The response does not infer traffic, restaurant overload or an absence of available
 riders from elapsed time. Recorded expired offers can be reported as evidence of an earlier offer timeout.
 
-| Failure | HTTP status and error code |
-|---|---|
-| Invalid request | `400 VALIDATION_ERROR` or `400 BAD_REQUEST` |
-| Unsupported question | `400 SUPPORT_QUESTION_UNSUPPORTED` |
-| Missing, invalid or expired JWT | `401 UNAUTHORIZED` |
-| Restaurant, rider or admin role | `403 FORBIDDEN` |
-| Missing order or another customer's order | `404 NOT_FOUND` |
-| Missing, malformed, unknown or excessive tool calls | `502 SUPPORT_AI_INVALID_RESPONSE` |
-| Missing provider key | `503 SUPPORT_AI_NOT_CONFIGURED` |
-| Provider quota exhausted | `503 SUPPORT_AI_RATE_LIMITED` |
-| Provider unavailable | `503 SUPPORT_AI_UNAVAILABLE` |
-| Provider timeout | `504 SUPPORT_AI_TIMEOUT` |
+| Failure                                             | HTTP status and error code                  |
+|-----------------------------------------------------|---------------------------------------------|
+| Invalid request                                     | `400 VALIDATION_ERROR` or `400 BAD_REQUEST` |
+| Unsupported question                                | `400 SUPPORT_QUESTION_UNSUPPORTED`          |
+| Missing, invalid or expired JWT                     | `401 UNAUTHORIZED`                          |
+| Restaurant, rider or admin role                     | `403 FORBIDDEN`                             |
+| Missing order or another customer's order           | `404 NOT_FOUND`                             |
+| Missing, malformed, unknown or excessive tool calls | `502 SUPPORT_AI_INVALID_RESPONSE`           |
+| Missing provider key                                | `503 SUPPORT_AI_NOT_CONFIGURED`             |
+| Provider quota exhausted                            | `503 SUPPORT_AI_RATE_LIMITED`               |
+| Provider unavailable                                | `503 SUPPORT_AI_UNAVAILABLE`                |
+| Provider timeout                                    | `504 SUPPORT_AI_TIMEOUT`                    |
 
 Errors use the existing JSON envelope and request ID. Provider bodies and credentials are excluded from errors.
 Requests have a 10-second provider timeout by default, and automatic retries are disabled. Quota exhaustion
@@ -807,6 +808,109 @@ Run `./mvnw -Dtest=DelayClassifierTests,GroqToolClientTests,SupportEndpointTests
 or `./mvnw test` for the full suite. These tests use a local HTTP provider simulation with dummy credentials.
 Integration checks use real PostgreSQL and Redis with isolated fixtures. They consume no cloud API quota.
 After setting a real key, manually check both supported questions against the live deployment.
+
+## API simulator
+
+G2 uses Python 3.10 or newer and its standard library. No `pip` packages or additional Maven dependencies are needed.
+Run commands from the repository root. The default run provisions 100 riders with capacity 2, 10 restaurants and
+20 customers, then creates, pays for and delivers 200 orders through the HTTP APIs.
+
+Start the dependencies and API in one terminal, using the development signing key from Local setup:
+
+```bash
+docker compose up -d --wait postgres redis
+export PAYMENT_WEBHOOK_SECRET='whsec_aiopen_r2_test'
+EVAL_ENABLED=true DISPATCH_WORKER_ENABLED=true ./mvnw spring-boot:run
+```
+
+After the API starts, run the simulator in another terminal:
+
+```bash
+export PAYMENT_WEBHOOK_SECRET='whsec_aiopen_r2_test'
+python3 scripts/simulate.py \
+  --base-url http://localhost:8080 \
+  --orders 200 \
+  --riders 100 \
+  --capacity 2
+```
+
+The webhook secret must match the API configuration. Actor JWTs come from `POST /api/eval/actors`; keep the
+application signing key stable throughout the run. An unavailable evaluator hook or disabled dispatch worker prevents
+a successful run. This simulation makes no AI provider calls.
+
+Each order follows this sequence:
+
+1. Create an order with its customer's JWT and a unique `Idempotency-Key`.
+2. Send a signed payment webhook, signing exactly the JSON bytes transmitted.
+3. Use its restaurant's JWT to transition `PLACED → ACCEPTED → READY`.
+4. Let the server's queue worker create rider offers. Poll the rider offers API approximately once per second and
+   accept offers with the recipient rider's JWT.
+5. Move the assigned rider toward pickup, then its delivery destination, sending location pings approximately every
+   five seconds. Use that rider's JWT for `PICKED_UP` and `DELIVERED`.
+6. Read every order through its customer's `GET /api/orders/{id}` and verify the final status, amount and assigned
+   rider.
+
+The client uses three bounded worker pools for order creation, rider actions and GPS writes. Each pool defaults to
+16 threads. The main loop submits finite tasks, so riders do not occupy a worker while waiting for another polling
+interval. A lock protects shared observations. The simulator attempts all offers for its own orders and checks the
+successful responses for rider capacity and duplicate assignment. Expected expired, closed, offline and capacity
+conflicts are counted. Other API errors fail the run. Offers for other runs are counted and left untouched.
+
+The evaluator seeds all restaurants at the same origin. Riders start within 80 metres of that origin and deliveries
+are 120–240 metres away. Movement uses straight lines at 10 metres per second and stops at pickup and delivery points.
+Idle riders also move, so success requires changed coordinates from all 100 riders. Route selection here belongs to
+the simulator; it does not add backend route planning. The default random seed is 7.
+
+Progress is printed every five seconds. The final report is written to `target/simulator-report.json`, which is
+ignored by Git. It contains counts, HTTP response totals, observed maximum rider load, ping gaps and a 95th percentile
+READY-request-to-offer-acceptance time. This latency includes the READY HTTP request, client polling and acceptance.
+It is not a measurement of worker execution alone. JWTs and the webhook secret are excluded from the report.
+
+A successful default run has `success=true`, all seven order phase counts equal to 200, `moving_riders=100`, at least
+200 location pings, `max_active_per_rider` no greater than 2 and both violation counters equal to zero. Exit code 0
+requires final GET verification too. API failures, observed invariant violations, interruption or the default
+180-second deadline produce a nonzero exit. POST requests are not retried automatically after ambiguous failures.
+
+Useful options:
+
+| Option                         | Default                        | Purpose                                         |
+|--------------------------------|--------------------------------|-------------------------------------------------|
+| `--base-url`                   | `http://localhost:8080`        | API address, including an optional path prefix. |
+| `--orders`, `--riders`         | `200`, `100`                   | Workload sizes.                                 |
+| `--restaurants`, `--customers` | `10`, `20`                     | Actor counts.                                   |
+| `--capacity`                   | `2`                            | Capacity requested from the evaluator hook.     |
+| `--workers`                    | `16`                           | Maximum threads in each of the three pools.     |
+| `--lat`, `--lng`               | `28.6139`, `77.2090`           | Shared restaurant origin.                       |
+| `--speed-mps`                  | `10`                           | Synthetic movement speed.                       |
+| `--timeout-seconds`            | `180`                          | Overall run deadline, including final reads.    |
+| `--http-timeout`               | `5`                            | Timeout applied to HTTP network operations.     |
+| `--seed`                       | `7`                            | Repeatable delivery coordinates.                |
+| `--report`                     | `target/simulator-report.json` | JSON output path.                               |
+
+Use a dedicated test instance for manual runs. Created actors, orders and payment events remain in that instance,
+including after failure or interruption. Repeated runs create new data. No deletion endpoint is required. Existing
+live offers may affect a shared instance even though the simulator only accepts offers for its own orders.
+
+Run the fast Python checks:
+
+```bash
+python3 -m unittest discover -s scripts -p 'test_simulator.py' -v
+```
+
+Run the full 200-order/100-rider HTTP integration test:
+
+```bash
+./mvnw -Dsimulator.integration=true -Dtest=SimulatorApiTests test
+```
+
+This opt-in test requires PostgreSQL, Redis, Python and the normal test JWT environment. It starts Spring Boot on a
+random port with its own database schema and Redis key prefix, launches the same Python simulator, then checks the
+report and persisted outcomes. Its temporary actors and orders are removed by the existing test fixture. Child
+process logs and reports go to `target/g2-api-*.log` and `target/g2-api-*.json`. Regular `./mvnw test` skips this longer
+test unless `-Dsimulator.integration=true` is supplied.
+
+This is a repeatable API workload for G2. It drives location and status changes that tracking can expose, but does
+not subscribe to SSE or establish production throughput and latency guarantees.
 
 ## Admin provisioning
 
@@ -837,7 +941,7 @@ runner rejects HTTP server mode.
 | `GET /api/riders/{id}/location`                 | The rider itself or an admin                                    |
 | `GET /api/riders/{id}/offers`                   | RIDER JWT matching the path ID                                  |
 | `POST /api/riders/{id}/offers/{offerId}/accept` | Matching rider, owned live offer and fresh location             |
-| `POST /api/support/ask`                        | Owning customer JWT, question and order ID                       |
+| `POST /api/support/ask`                         | Owning customer JWT, question and order ID                      |
 | `GET /api/auth/me`                              | Any valid actor JWT                                             |
 | `GET /api/actors/{actorId}`                     | The actor itself or an admin                                    |
 
