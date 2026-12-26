@@ -52,6 +52,12 @@ public class Order {
     protected Order() {
     }
 
+    void recordSuccessfulPayment(Instant confirmedAt) {
+        if (this.paidAt == null) {
+            this.paidAt = confirmedAt;
+        }
+    }
+
     void changeStatus(OrderStatus target, Instant changedAt) {
         this.status = target;
         this.statusChangedAt = changedAt;
