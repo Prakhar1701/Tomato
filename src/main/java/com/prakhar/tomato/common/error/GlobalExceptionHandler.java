@@ -2,6 +2,7 @@ package com.prakhar.tomato.common.error;
 
 import com.prakhar.tomato.actor.ActorNotFoundException;
 import com.prakhar.tomato.orders.IdempotencyConflictException;
+import com.prakhar.tomato.orders.OrderNotFoundException;
 import com.prakhar.tomato.restaurants.RestaurantNotFoundException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -31,6 +32,11 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(ActorNotFoundException.class)
     ResponseEntity<ApiError> actorMissing(ActorNotFoundException exception) {
         return respond(HttpStatus.NOT_FOUND, ApiError.of("NOT_FOUND", "Actor not found"));
+    }
+
+    @ExceptionHandler(OrderNotFoundException.class)
+    ResponseEntity<ApiError> orderMissing(OrderNotFoundException exception) {
+        return respond(HttpStatus.NOT_FOUND, ApiError.of("NOT_FOUND", "Order not found"));
     }
 
     @ExceptionHandler(RestaurantNotFoundException.class)

@@ -4,6 +4,7 @@ import com.prakhar.tomato.actor.ActorRole;
 import com.prakhar.tomato.actor.ActorService;
 import com.prakhar.tomato.orders.dto.CreateOrderRequest;
 import com.prakhar.tomato.orders.dto.CreateOrderResponse;
+import com.prakhar.tomato.orders.dto.OrderResponse;
 import com.prakhar.tomato.restaurants.RestaurantService;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.access.prepost.PreAuthorize;
@@ -55,6 +56,19 @@ public class OrderService {
         Order stored = orders.findByCustomerIdAndIdempotencyKey(customerId, idempotencyKey)
                 .orElseThrow(() -> new IllegalStateException("Order insert did not produce a stored order"));
         return replay(stored, fingerprint);
+    }
+
+    @PreAuthorize("hasAnyRole('CUSTOMER', 'RESTAURANT', 'ADMIN') "
+            + "and #actorId.toString() == authentication.name and hasRole(#role.name())")
+    @Transactional(readOnly = true)
+    public OrderResponse get(UUID orderId, UUID actorId, ActorRole role) {
+        var visible = switch (role) {
+            case CUSTOMER -> orders.findByIdAndCustomerId(orderId, actorId);
+            case RESTAURANT -> orders.findByIdAndRestaurantId(orderId, actorId);
+            case ADMIN -> orders.findById(orderId);
+            case RIDER -> throw new AccessDeniedException("Rider access requires an order assignment");
+        };
+        return OrderResponse.from(visible.orElseThrow(OrderNotFoundException::new));
     }
 
     private CreateOrderResponse replay(Order order, String fingerprint) {

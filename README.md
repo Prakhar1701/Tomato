@@ -11,9 +11,10 @@ Spring Boot backend for order dispatch and live tracking, built incrementally ag
 - Flag-controlled evaluator actor provisioning, with rider capacity and initial coordinates persisted.
 - Operator-only admin provisioning command.
 - Customer order creation with PostgreSQL-enforced idempotency.
+- Order retrieval scoped to the customer, restaurant or admin role.
 - OpenAPI JSON at `/v3/api-docs` and Swagger UI through `/docs`.
 
-Order retrieval and status transitions, payments, live location ingestion, asynchronous dispatch, tracking and AI
+Order status transitions, payments, live location ingestion, asynchronous dispatch, tracking and AI
 support are subsequent milestones.
 
 ## Local setup
@@ -155,11 +156,44 @@ uniqueness across concurrent requests and application instances. The following r
 and retrieves the committed winner. A preliminary lookup is only a retry optimization.
 
 POST retries replay the original creation response, including `status: PLACED`, even if the stored order later changes
-state. Order retrieval will expose current state in the next checkpoint. The order starts at `PLACED`; payment
+state. `GET /api/orders/{id}` returns the current stored state. The order starts at `PLACED`; payment
 processing, status transitions and dispatch are subsequent checkpoints.
 
 The two parallel-request integration checks use committed fixtures, a start barrier, separate HTTP requests and database
 transactions, and clean up their own fixture data afterward.
+
+## Order retrieval and ownership
+
+`GET /api/orders/{id}` requires a valid JWT and returns `200` with the current stored `id`, `status` and `total`. No
+`Idempotency-Key` header is required for a read.
+
+```json
+{
+  "id": "<order UUID>",
+  "status": "PLACED",
+  "total": 250.00
+}
+```
+
+| Caller                         | Access                                            |
+|--------------------------------|---------------------------------------------------|
+| Owning customer                | Read their own order                              |
+| Order's restaurant             | Read an order placed with that restaurant         |
+| Admin                          | Read any order                                    |
+| Another customer or restaurant | `404`, using the same response as a missing order |
+| Rider                          | `403` until assignment support is implemented     |
+| Missing or invalid JWT         | `401`                                             |
+
+Customer and restaurant access is enforced in the database query, using both order ID and the caller's ownership ID. The
+caller ID and role come from the validated JWT. Query parameters cannot change that identity or role. The service also
+checks the supplied identity and role against the security context before querying.
+
+A missing order and an order outside the permitted scope both return `NOT_FOUND` with the message `Order not found`.
+This policy avoids confirming another customer's or restaurant's order exists. An invalid UUID returns `400`.
+
+The GET response reports current state; a repeated POST continues to replay its original creation response. Internal
+idempotency keys and request fingerprints are excluded from the GET response. Assigned-rider reads will be introduced
+with dispatch in M4.
 
 ## Admin provisioning
 
@@ -179,11 +213,12 @@ runner rejects HTTP server mode.
 
 ## Existing protected endpoints
 
-| Endpoint                    | Authorization                    |
-|-----------------------------|----------------------------------|
-| `POST /api/orders`          | CUSTOMER JWT and Idempotency-Key |
-| `GET /api/auth/me`          | Any valid actor JWT              |
-| `GET /api/actors/{actorId}` | The actor itself or an admin     |
+| Endpoint                    | Authorization                              |
+|-----------------------------|--------------------------------------------|
+| `POST /api/orders`          | CUSTOMER JWT and Idempotency-Key           |
+| `GET /api/orders/{id}`      | Owning customer, order restaurant or admin |
+| `GET /api/auth/me`          | Any valid actor JWT                        |
+| `GET /api/actors/{actorId}` | The actor itself or an admin               |
 
 Errors use the same envelope, including validation field details and a request ID:
 

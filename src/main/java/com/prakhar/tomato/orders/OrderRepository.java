@@ -12,6 +12,10 @@ import java.util.UUID;
 public interface OrderRepository extends JpaRepository<Order, UUID> {
     Optional<Order> findByCustomerIdAndIdempotencyKey(UUID customerId, String idempotencyKey);
 
+    Optional<Order> findByIdAndCustomerId(UUID id, UUID customerId);
+
+    Optional<Order> findByIdAndRestaurantId(UUID id, UUID restaurantId);
+
     @Modifying(flushAutomatically = true)
     @Query(value = """
             INSERT INTO orders (

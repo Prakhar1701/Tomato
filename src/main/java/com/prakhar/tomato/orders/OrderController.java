@@ -1,8 +1,10 @@
 package com.prakhar.tomato.orders;
 
+import com.prakhar.tomato.actor.ActorRole;
 import com.prakhar.tomato.common.error.ApiError;
 import com.prakhar.tomato.orders.dto.CreateOrderRequest;
 import com.prakhar.tomato.orders.dto.CreateOrderResponse;
+import com.prakhar.tomato.orders.dto.OrderResponse;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.media.Content;
 import io.swagger.v3.oas.annotations.media.Schema;
@@ -22,12 +24,33 @@ import java.util.UUID;
 
 @RestController
 @RequestMapping("/api/orders")
-@Tag(name = "Orders", description = "Customer order creation")
+@Tag(name = "Orders", description = "Order creation and retrieval")
 public class OrderController {
     private final OrderService orders;
 
     public OrderController(OrderService orders) {
         this.orders = orders;
+    }
+
+    @Operation(summary = "Get an order", description = "Returns the current stored status and total. "
+            + "A CUSTOMER can read their own orders; a RESTAURANT can read orders placed with that restaurant; "
+            + "ADMIN can read any order. Missing orders and orders outside the caller's scope return the same 404. "
+            + "Rider reads require assignment support, which is a later checkpoint.")
+    @ApiResponses({
+            @ApiResponse(responseCode = "200", description = "Current order state"),
+            @ApiResponse(responseCode = "400", description = "Invalid order UUID",
+                    content = @Content(mediaType = "application/json", schema = @Schema(implementation = ApiError.class))),
+            @ApiResponse(responseCode = "401", description = "Missing, invalid or expired JWT",
+                    content = @Content(mediaType = "application/json", schema = @Schema(implementation = ApiError.class))),
+            @ApiResponse(responseCode = "403", description = "Caller role is not permitted to read orders",
+                    content = @Content(mediaType = "application/json", schema = @Schema(implementation = ApiError.class))),
+            @ApiResponse(responseCode = "404", description = "Order not found in the caller's permitted scope",
+                    content = @Content(mediaType = "application/json", schema = @Schema(implementation = ApiError.class)))
+    })
+    @GetMapping(path = "/{id}", produces = MediaType.APPLICATION_JSON_VALUE)
+    public OrderResponse get(@PathVariable("id") UUID orderId, @AuthenticationPrincipal Jwt jwt) {
+        return orders.get(orderId, UUID.fromString(jwt.getSubject()),
+                ActorRole.valueOf(jwt.getClaimAsString("role")));
     }
 
     @Operation(summary = "Create an order", description = "Requires a CUSTOMER JWT and an Idempotency-Key header "
