@@ -16,9 +16,10 @@ Spring Boot backend for order dispatch and live tracking, built incrementally ag
 - Signed payment webhooks with timestamp checks, durable event deduplication and amount validation.
 - Rider location ingestion, Redis GEO radius searches and 60-second offline detection.
 - Asynchronous dispatch, capacity reservations, 30-second offers and rider assignment.
+- Customer-only live order tracking with Server-Sent Events and an updated delivery ETA.
 - OpenAPI JSON at `/v3/api-docs` and Swagger UI through `/docs`.
 
-Customer tracking and AI support are subsequent milestones.
+AI support is the next milestone.
 
 ## Local setup
 
@@ -416,7 +417,7 @@ including when a stationary rider sends the same coordinates.
 
 The companion `GET /api/riders/{id}/location` lets the rider or an admin inspect presence. It returns the same online
 shape, or `{"id":"<rider UUID>","online":false,"location":null}` when there has been no live ping or the latest accepted
-fresh ping is at least 60 seconds old. Customers will use order-scoped tracking in M5 rather than this rider endpoint.
+fresh ping is at least 60 seconds old. Customers use the order tracking endpoint below.
 No live ping updates the PostgreSQL seed coordinates.
 
 Missing/invalid JWTs return `401`; an unauthorized identity/role returns `403`; a missing authorized rider profile
@@ -589,6 +590,101 @@ schema and Redis prefix so it cannot poll development jobs. Test cleanup removes
 configuration disables polling. The scheduler test explicitly enables it and waits for a committed READY job to
 produce an offer. Other tests advance fixture deadlines and run worker attempts explicitly for deterministic races.
 
+## Live order tracking
+
+Open `GET /api/orders/{id}/track` with the owning customer's JWT and `Accept: text/event-stream`.
+The endpoint takes no request body or idempotency key. A successful subscription returns HTTP 200 with
+`Content-Type: text/event-stream` and keeps the response open. The endpoint is also documented at `/docs`.
+
+Run the API using the local setup above. In a second terminal, replace the following placeholders with an
+order ID from `POST /api/orders` and that order's owning customer JWT from the evaluator hook.
+
+```bash
+ORDER_ID='<order UUID>'
+CUSTOMER_TOKEN='<owning customer JWT>'
+
+curl -i -N "http://localhost:8080/api/orders/$ORDER_ID/track" \
+  -H "Authorization: Bearer $CUSTOMER_TOKEN" \
+  -H "Accept: text/event-stream"
+```
+
+`-i` displays response headers and `-N` displays streamed output without curl's normal output buffering. Keep
+this terminal open. Starting from a newly created PLACED order, use another terminal or Swagger UI to exercise
+the following flow.
+
+1. Send the signed payment webhook with an amount matching the order total, using the mock provider script above.
+2. As the owning restaurant, request ACCEPTED and then READY through `POST /api/orders/{id}/status`.
+3. Send rider location pings every five seconds. The dispatch worker offers the READY order to an eligible rider.
+4. As the offered rider, poll `GET /api/riders/{id}/offers`, then accept with
+   `POST /api/riders/{id}/offers/{offerId}/accept`. The stream should now include the assigned rider and ETA.
+5. As that rider, request PICKED_UP and continue sending location pings toward the delivery coordinates.
+   The stream should show the new location and an updated estimate.
+6. Request DELIVERED. Expect one final tracking event followed by a closed response.
+
+Each named `tracking` event contains a complete JSON snapshot. A frame ends with a blank line. The following
+illustrative frame shows a rider who has picked up an order.
+
+```text
+event:tracking
+data:{"id":"<order UUID>","status":"PICKED_UP","total":250.00,"rider_id":"<rider UUID>","location_status":"ONLINE","location":{"lat":28.619,"lng":77.209,"recorded_at":"2026-12-26T10:00:00Z","last_seen_at":"2026-12-26T10:00:00Z"},"eta_seconds":34}
+
+```
+
+| Field             | Meaning                                                                                              |
+|-------------------|------------------------------------------------------------------------------------------------------|
+| `id`              | The subscribed order UUID.                                                                           |
+| `status`          | The current order status stored in PostgreSQL.                                                       |
+| `total`           | The stored order total, in the same major currency units used by the order API.                      |
+| `rider_id`        | The assigned rider UUID during an active assignment, otherwise null. Terminal snapshots return null. |
+| `location_status` | The availability of tracking data, as described below.                                               |
+| `location`        | Fresh coordinates for the assigned rider with `recorded_at` and `last_seen_at`, otherwise null.      |
+| `eta_seconds`     | Estimated seconds remaining, or null when no estimate is available. DELIVERED returns zero.          |
+
+A new connection gets the current state immediately. Spring MVC pushes changes using Server-Sent Events (SSE).
+Each instance refreshes only its own active subscriptions, with a one-second delay between passes by default.
+Set `app.tracking.refresh-ms` to adjust that delay. The server deduplicates identical subscriptions for database
+reads, matches every order with its customer in one PostgreSQL query, and reuses a rider's location across orders
+within that refresh. PostgreSQL supplies order state and assignment, and Redis supplies live rider positions.
+Riders still send pings every five seconds. The refresh does not generate additional position samples.
+
+Each connection may have one write in progress. The feed represents current state, so fast successive changes
+can appear together in a later snapshot. A slow client can skip an intermediate snapshot. There is no event
+history replay or `Last-Event-ID` resume. Reconnecting starts with the latest stored state. A terminal order
+returns its final snapshot and closes again. Idle streams receive a comment heartbeat approximately every
+15 seconds. That heartbeat does not refresh rider presence.
+
+| Location status | What the customer sees                                                                                                               |
+|-----------------|--------------------------------------------------------------------------------------------------------------------------------------|
+| `UNASSIGNED`    | The current order status, without coordinates or an ETA. A pending offer grants no location access.                                  |
+| `ONLINE`        | The assigned rider's latest point, both timestamps and `eta_seconds`.                                                                |
+| `OFFLINE`       | A rider is assigned but has no fresh point. A rider silent for 60 seconds is offline. Coordinates and ETA are null until a new ping. |
+| `UNAVAILABLE`   | Redis could not provide a position. The order status remains visible. A later refresh retries.                                       |
+| `FINISHED`      | No rider ID or coordinates. ETA is zero for DELIVERED and null for CANCELLED. The stream closes.                                     |
+
+Before pickup the estimate covers rider to restaurant, then restaurant to customer, with 90 seconds for collection.
+After pickup only rider to customer remains. The calculation uses Haversine distance, a road distance multiplier of
+1.25 and a speed assumption of 20 km/h. An active trip reports at least one second. This is a distance-based
+estimate, with no live traffic input.
+
+The JWT must carry the CUSTOMER role. Missing or invalid credentials return 401, other roles get 403, and both
+a missing order and another customer's order return 404. Invalid UUIDs return 400. These errors use the shared
+JSON error envelope before the stream opens. Expired credentials also return 401. An open stream ends when
+its JWT expires. Use fresh credentials when reconnecting. A customer token can subscribe only to orders owned
+by its subject. Restaurant, rider and admin tokens do not grant access to this stream.
+
+Delivery and cancellation send a final event and close the stream. Cancellation clears the rider ID, location
+and ETA. If PostgreSQL becomes unavailable or ownership can no longer be verified, the existing stream closes.
+After a committed SSE response, failures are handled through stream closure or tracking availability fields.
+They cannot replace the existing HTTP response with a new JSON error status.
+
+The response includes `Cache-Control: no-store, no-transform` and `X-Accel-Buffering: no`. Configure deployment
+proxies to forward SSE frames promptly and allow responses to remain open. These headers alone do not verify the
+deployed proxy configuration. Test streaming through the public deployment URL.
+
+Run `./mvnw -Dtest=DeliveryEtaTests,OrderTrackingTests test` with PostgreSQL and Redis running to check ETA,
+authorization, assignment, movement, offline recovery, Redis failure, subscriber isolation, terminal events,
+JWT expiry and the OpenAPI schema. The stream tests use a real HTTP connection. Run `./mvnw test` for the full suite.
+
 ## Admin provisioning
 
 In a private operator terminal with the same database and signing-key environment, create an admin and obtain its JWT:
@@ -611,6 +707,7 @@ runner rejects HTTP server mode.
 |-------------------------------------------------|-----------------------------------------------------------------|
 | `POST /api/orders`                              | CUSTOMER JWT and Idempotency-Key                                |
 | `GET /api/orders/{id}`                          | Customer, order restaurant, assigned rider or admin             |
+| `GET /api/orders/{id}/track`                    | Owning customer JWT, server-sent events                         |
 | `POST /api/orders/{id}/status`                  | Role, order ownership or rider assignment, and legal transition |
 | `POST /api/payments/webhook`                    | Provider HMAC signature and timestamp; no JWT                   |
 | `POST /api/riders/{id}/location`                | RIDER JWT matching the path ID                                  |
