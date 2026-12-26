@@ -18,6 +18,12 @@ app:
     cleanup-enabled: ${RIDER_LOCATION_CLEANUP_ENABLED:true}
     cleanup-batch-size: 500
     cleanup-interval-ms: 5000
+  support:
+    ai:
+      api-key: ${GROQ_API_KEY:}
+      model: ${SUPPORT_AI_MODEL:openai/gpt-oss-20b}
+      endpoint: ${SUPPORT_AI_ENDPOINT:https://api.groq.com/openai/v1/chat/completions}
+      timeout: 10s
   payments:
     webhook:
       secret: ${PAYMENT_WEBHOOK_SECRET:whsec_aiopen_r2_test}
