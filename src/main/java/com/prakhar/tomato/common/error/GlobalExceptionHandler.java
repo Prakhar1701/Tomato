@@ -6,6 +6,8 @@ import com.prakhar.tomato.orders.OrderNotFoundException;
 import com.prakhar.tomato.orders.OrderStateConflictException;
 import com.prakhar.tomato.payments.PaymentWebhookException;
 import com.prakhar.tomato.restaurants.RestaurantNotFoundException;
+import com.prakhar.tomato.riders.RiderNotFoundException;
+import com.prakhar.tomato.riders.location.RiderLocationException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.core.Ordered;
@@ -61,6 +63,20 @@ public class GlobalExceptionHandler {
     ResponseEntity<ApiError> paymentWebhookFailure(PaymentWebhookException exception) {
         return respond(exception.getStatus(),
                 ApiError.of(exception.getCode(), exception.getMessage(), exception.getFields()));
+    }
+
+    @ExceptionHandler(RiderNotFoundException.class)
+    ResponseEntity<ApiError> riderMissing(RiderNotFoundException exception) {
+        return respond(HttpStatus.NOT_FOUND, ApiError.of("NOT_FOUND", "Rider not found"));
+    }
+
+    @ExceptionHandler(RiderLocationException.class)
+    ResponseEntity<ApiError> riderLocationFailure(RiderLocationException exception) {
+        ApiError error = ApiError.of(exception.getCode(), exception.getMessage());
+        if (exception.getStatus().is5xxServerError()) {
+            log.error("API error {}", error.error().requestId(), exception);
+        }
+        return respond(exception.getStatus(), error);
     }
 
     @ExceptionHandler(AccessDeniedException.class)

@@ -14,10 +14,10 @@ Spring Boot backend for order dispatch and live tracking, built incrementally ag
 - Order retrieval scoped to the customer, restaurant or admin role.
 - Legal order transitions, role-specific cancellation and durable READY dispatch jobs.
 - Signed payment webhooks with timestamp checks, durable event deduplication and amount validation.
+- Rider location ingestion, Redis GEO radius searches and 60-second offline detection.
 - OpenAPI JSON at `/v3/api-docs` and Swagger UI through `/docs`.
 
-Live location ingestion, the asynchronous dispatch worker, tracking and AI
-support are subsequent milestones.
+The asynchronous dispatch worker, customer tracking and AI support are subsequent milestones.
 
 ## Local setup
 
@@ -33,10 +33,10 @@ export JWT_SECRET_BASE64="$(openssl rand -base64 32)"
 Reuse the same signing key when provisioning tokens and running the API. Generating another key invalidates previously
 issued tokens. Supply the key through environment configuration; do not commit it.
 
-Start PostgreSQL and run the tests:
+Start PostgreSQL and Redis, then run the tests:
 
 ```bash
-docker compose up -d --wait postgres
+docker compose up -d --wait postgres redis
 ./mvnw test
 ```
 
@@ -102,8 +102,8 @@ The `200` response has exactly these groups and entry fields:
 ```
 
 This example shows entry shapes; array lengths match the requested counts. Counts may be zero, capacity must be at least
-one, and latitude and longitude must be valid geographic coordinates. Initial rider coordinates are seed data; live ping
-ingestion is a later milestone.
+one, and latitude and longitude must be valid geographic coordinates. Initial rider coordinates are seed data. A rider
+becomes online only after an accepted live location ping; provisioning alone does not refresh live presence.
 
 ## Order creation and idempotency
 
@@ -364,6 +364,130 @@ the helper process and API process. Use `--base-url https://your-deployment.exam
 After a successful payment, authorize as the order's restaurant in `/docs` and request ACCEPTED, then READY. That
 creates the durable dispatch job consumed in M4.
 
+## Rider locations and offline detection
+
+### Ingestion and presence
+
+The required endpoint is `POST /api/riders/{id}/location`. Send the rider's JWT in the Authorization header. A rider can
+write only their own location; customers, restaurants, admins and other riders cannot send pings on their behalf.
+The actor must also have an existing rider profile.
+
+The brief fixes the endpoint but not the location body. This implementation accepts:
+
+```json
+{
+  "lat": 28.6139,
+  "lng": 77.2090
+}
+```
+
+`lat` and `lng` are required numbers. Latitude is limited to Redis GEO's supported range of -85.05112878 through
+85.05112878 degrees; longitude is -180 through 180. An optional ISO-8601 UTC `recorded_at` can be supplied. Send pings
+every five seconds. Timestamps are compared at millisecond precision.
+
+A successful ping returns `200`:
+
+```json
+{
+  "id": "<rider UUID>",
+  "online": true,
+  "location": {
+    "lat": 28.6139,
+    "lng": 77.2090,
+    "recorded_at": "2026-12-26T10:00:00Z",
+    "last_seen_at": "2026-12-26T10:00:01Z"
+  }
+}
+```
+
+`last_seen_at` comes from Redis server time. `recorded_at` is the supplied sample time, or server receipt time if
+omitted.
+The optional timestamp must be no more than 60 seconds old or 5 seconds ahead of Redis time. Devices should keep their
+clocks synchronized when supplying timestamps. Without `recorded_at`, the latest arrival wins, including delayed network
+requests; clients needing sample-order protection must supply it consistently.
+
+| Timestamped delivery                           | Result                                   |
+|------------------------------------------------|------------------------------------------|
+| Newer sample within the allowed window         | Update the point and heartbeat           |
+| Older sample than the stored sample            | `409 STALE_RIDER_LOCATION`               |
+| Identical timestamp and equivalent coordinates | `200`, preserving the original heartbeat |
+| Identical timestamp and different coordinates  | `409 LOCATION_TIMESTAMP_CONFLICT`        |
+| Timestamp outside the allowed window           | `400 INVALID_LOCATION_TIMESTAMP`         |
+
+An expired duplicate does not bring a rider online. Repeated requests without a timestamp count as fresh heartbeats,
+including when a stationary rider sends the same coordinates.
+
+The companion `GET /api/riders/{id}/location` lets the rider or an admin inspect presence. It returns the same online
+shape, or `{"id":"<rider UUID>","online":false,"location":null}` when there has been no live ping or the latest accepted
+fresh ping is at least 60 seconds old. Customers will use order-scoped tracking in M5 rather than this rider endpoint.
+No live ping updates the PostgreSQL seed coordinates.
+
+Missing/invalid JWTs return `401`; an unauthorized identity/role returns `403`; a missing authorized rider profile
+returns
+`404`; malformed coordinates or timestamps return `400`; Redis failures return `503 LOCATION_STORE_UNAVAILABLE`. All
+use the existing error envelope and request ID. The operations are documented at `/docs`.
+
+### Redis data and request flow
+
+The Redis server runs as a separate Compose service. Spring Boot's Redis starter supplies Spring Data Redis and its
+Lettuce client. The application uses StringRedisTemplate and cached RedisScript beans; no Redis repository entities
+are needed. All three keys use the same configurable hash tag so a future cluster can execute each script in one slot:
+
+| Key                         | Structure      | Purpose                                                   |
+|-----------------------------|----------------|-----------------------------------------------------------|
+| `{tomato:riders}:geo`       | GEO sorted set | Rider coordinates for radius searches                     |
+| `{tomato:riders}:last_seen` | Sorted set     | Rider UUID scored by accepted server receipt milliseconds |
+| `{tomato:riders}:positions` | Hash           | Rider UUID mapped to latest coordinates and timestamps    |
+
+The prefix is configurable through `RIDER_LOCATION_KEY_PREFIX`. Do not change the three keys independently.
+
+The HTTP flow is JWT verification, DTO validation, service ownership check, an indexed PostgreSQL profile-existence
+read, and one Redis update script. The profile read's transaction finishes before the Redis operation. There is no
+cross-database transaction and no PostgreSQL location write per ping. Memory holds one latest point per indexed rider,
+not a growing ping history.
+
+The Lua update script validates timestamp ordering and updates GEO, metadata and heartbeat without interleaving with
+another ping or cleanup script. Lua is Redis's server-side scripting language. Scripts provide isolation from other
+commands, not rollback of earlier commands on an error. The write scripts therefore check key types before mutation;
+reads also require matching metadata and heartbeat timestamps. Redis errors are surfaced as unavailable rather than
+pretending a ping succeeded.
+
+An internal nearby search uses GEOSEARCH with a radius, ascending distance and freshness filtering. It filters stale
+candidates before returning results, without a raw nearest-N limit that could hide an online rider behind stale ones.
+The result contains online riders; M4 must check and reserve capacity in PostgreSQL before offering/assigning work.
+Ingestion does not run dispatch or consume the durable queue in an HTTP request.
+
+### Offline timing and cleanup
+
+Presence reads and nearby searches use Redis TIME and exclude a rider when `now - last_seen_at >= 60,000 ms`.
+Offline correctness does not depend on a timer, Java process clock, TTL notification or cleanup having run.
+
+A scheduled Lua cleanup runs every five seconds by default, removing up to 500 stale riders from all three structures.
+It cannot interleave with a new ping. Multiple API instances may run cleanup safely. A backlog can delay physical
+removal but cannot make stale riders eligible. After a Redis restart, recovered entries are still checked for freshness.
+
+The scheduler runs only in the servlet application, so the admin provisioning CLI does not run background cleanup.
+`RIDER_LOCATION_CLEANUP_ENABLED=false` disables physical cleanup for operational/debugging use; freshness checks remain
+active. The local Redis Compose service uses append-only persistence and a dedicated volume.
+
+### Configuration and verification
+
+`REDIS_URL` defaults to `redis://localhost:6379`. Use the deployment Redis URL in hosting configuration. If the API is
+later placed inside Compose, use the service hostname `redis`, because localhost would refer to the API container.
+Redis connection and command timeouts default to two seconds.
+
+Run tests with both services available. The existing test properties keep Hikari minimum-idle at zero and disable the
+background location scheduler. New tests use a unique Redis key prefix and delete only their own three keys. They call
+cleanup explicitly and age fixture timestamps instead of sleeping for a minute. They exercise real Redis GEO and Lua,
+nearest ordering, radius filtering, offline reads, duplicate/out-of-order pings, cleanup bounds, cleanup racing with
+pings,
+parallel timestamped updates, ownership, validation, the common error response and OpenAPI. No Testcontainers, embedded
+Redis dependency or Redis database flush is introduced.
+
+Manual check: provision a rider, authorize with that rider's JWT at `/docs`, send a location ping and read its presence.
+Stop pings for at least 60 seconds, then read again; `online` must be false. Send a fresh ping to bring it online again.
+There is no new Flyway migration in M3.
+
 ## Admin provisioning
 
 In a private operator terminal with the same database and signing-key environment, create an admin and obtain its JWT:
@@ -382,14 +506,16 @@ runner rejects HTTP server mode.
 
 ## Existing protected endpoints
 
-| Endpoint                       | Authorization                                                   |
-|--------------------------------|-----------------------------------------------------------------|
-| `POST /api/orders`             | CUSTOMER JWT and Idempotency-Key                                |
-| `GET /api/orders/{id}`         | Owning customer, order restaurant or admin                      |
-| `POST /api/orders/{id}/status` | Role, order ownership or rider assignment, and legal transition |
-| `POST /api/payments/webhook`   | Provider HMAC signature and timestamp; no JWT                   |
-| `GET /api/auth/me`             | Any valid actor JWT                                             |
-| `GET /api/actors/{actorId}`    | The actor itself or an admin                                    |
+| Endpoint                         | Authorization                                                   |
+|----------------------------------|-----------------------------------------------------------------|
+| `POST /api/orders`               | CUSTOMER JWT and Idempotency-Key                                |
+| `GET /api/orders/{id}`           | Owning customer, order restaurant or admin                      |
+| `POST /api/orders/{id}/status`   | Role, order ownership or rider assignment, and legal transition |
+| `POST /api/payments/webhook`     | Provider HMAC signature and timestamp; no JWT                   |
+| `POST /api/riders/{id}/location` | RIDER JWT matching the path ID                                  |
+| `GET /api/riders/{id}/location`  | The rider itself or an admin                                    |
+| `GET /api/auth/me`               | Any valid actor JWT                                             |
+| `GET /api/actors/{actorId}`      | The actor itself or an admin                                    |
 
 Errors use the same envelope, including validation field details and a request ID:
 
