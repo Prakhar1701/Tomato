@@ -4,6 +4,7 @@ import com.prakhar.tomato.actor.ActorNotFoundException;
 import com.prakhar.tomato.orders.IdempotencyConflictException;
 import com.prakhar.tomato.orders.OrderNotFoundException;
 import com.prakhar.tomato.orders.OrderStateConflictException;
+import com.prakhar.tomato.payments.PaymentWebhookException;
 import com.prakhar.tomato.restaurants.RestaurantNotFoundException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -54,6 +55,12 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(OrderStateConflictException.class)
     ResponseEntity<ApiError> orderStateConflict(OrderStateConflictException exception) {
         return respond(HttpStatus.CONFLICT, ApiError.of(exception.getCode(), exception.getMessage()));
+    }
+
+    @ExceptionHandler(PaymentWebhookException.class)
+    ResponseEntity<ApiError> paymentWebhookFailure(PaymentWebhookException exception) {
+        return respond(exception.getStatus(),
+                ApiError.of(exception.getCode(), exception.getMessage(), exception.getFields()));
     }
 
     @ExceptionHandler(AccessDeniedException.class)

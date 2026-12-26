@@ -8,6 +8,10 @@ app:
     enabled: ${EVAL_ENABLED:false}
   admin-bootstrap:
     enabled: ${ADMIN_BOOTSTRAP_ENABLED:false}
+  payments:
+    webhook:
+      secret: ${PAYMENT_WEBHOOK_SECRET:whsec_aiopen_r2_test}
+      tolerance-seconds: 300
 
 spring:
   application:

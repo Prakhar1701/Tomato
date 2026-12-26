@@ -13,9 +13,10 @@ Spring Boot backend for order dispatch and live tracking, built incrementally ag
 - Customer order creation with PostgreSQL-enforced idempotency.
 - Order retrieval scoped to the customer, restaurant or admin role.
 - Legal order transitions, role-specific cancellation and durable READY dispatch jobs.
+- Signed payment webhooks with timestamp checks, durable event deduplication and amount validation.
 - OpenAPI JSON at `/v3/api-docs` and Swagger UI through `/docs`.
 
-Payments, live location ingestion, the asynchronous dispatch worker, tracking and AI
+Live location ingestion, the asynchronous dispatch worker, tracking and AI
 support are subsequent milestones.
 
 ## Local setup
@@ -158,7 +159,7 @@ and retrieves the committed winner. A preliminary lookup is only a retry optimiz
 
 POST retries replay the original creation response, including `status: PLACED`, even if the stored order later changes
 state. `GET /api/orders/{id}` returns the current stored state. The order starts at `PLACED`; payment
-processing and the dispatch worker are subsequent checkpoints.
+confirmation is implemented below; the dispatch worker is a subsequent checkpoint.
 
 The two parallel-request integration checks use committed fixtures, a start barrier, separate HTTP requests and database
 transactions, and clean up their own fixture data afterward.
@@ -237,10 +238,11 @@ V4 adds `paid_at`, `assigned_rider_id` and `status_changed_at` to orders. The st
 request fields cannot supply payment confirmation or assign a rider. Database constraints also require payment before
 accepted/prepared/delivery states and an assigned rider for pickup and delivery.
 
-M6 will write payment confirmation after verifying the signed webhook. M4 will write assignments through safe offer
-acceptance. Until those modules are built, new orders remain unpaid and unassigned; acceptance returns
-`PAYMENT_REQUIRED`, and unassigned riders cannot perform delivery actions. Integration fixtures set these prerequisites
-only in test code. The existing GET rider policy will be extended when assigned-rider reads are introduced in M4.
+The M6 webhook writes payment confirmation after verifying its signature and amount. M4 will write assignments through
+safe offer acceptance. New orders remain unpaid until the signed webhook succeeds; acceptance returns `PAYMENT_REQUIRED`
+before that confirmation. Unassigned riders cannot perform delivery actions. Integration fixtures set these
+prerequisites only in test code. The existing GET rider policy will be extended when assigned-rider reads are introduced
+in M4.
 
 `status_changed_at` records actual transitions and is preserved on no-op retries. The assigned rider association is
 retained for delivery history; future capacity accounting must count active work rather than every historical
@@ -262,6 +264,105 @@ cancellation handling for active offers and capacity reservations.
 The status integration tests cover permission and prerequisite failures, terminal states, cancellation windows, no-op
 retries, real database constraints and rollback after an actual queue insert. Parallel tests check repeated READY
 requests and cancellation racing with READY.
+
+## Signed payment webhook
+
+The evaluator contract is:
+
+- `POST /api/payments/webhook`
+- `Content-Type: application/json`
+- Header: `X-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256>`
+- Signing input: the timestamp text, a dot, and the exact raw body bytes.
+- The HMAC key is the UTF-8 secret string, including its `whsec_` prefix.
+
+```json
+{
+  "id": "evt_example_001",
+  "type": "payment.succeeded",
+  "data": {
+    "order_id": "<order UUID>",
+    "amount": 250.00
+  }
+}
+```
+
+Set the evaluator deployment environment to:
+
+```text
+PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test
+EVAL_ENABLED=true
+```
+
+The webhook secret is independent of `JWT_SECRET_BASE64`. The configuration defaults to the evaluator's published mock
+secret and can be supplied through the environment. The webhook requires its signature rather than a JWT; only this
+exact POST path is exempt from JWT authentication.
+
+The controller reads raw bytes, verifies the signature and timestamp, then decodes and validates JSON before starting
+payment processing. It does not reserialize JSON to verify a signature. Signature hex is compared using the JDK
+digest-comparison API. Each verification has its own `Mac` instance for concurrent-request safety.
+
+The default timestamp tolerance is 300 seconds in either direction, inclusive. `app.payments.webhook.tolerance-seconds`
+is configurable from 1 to 3600 seconds. Missing, malformed, incorrect, expired or far-future signatures return
+`401 INVALID_WEBHOOK_SIGNATURE`.
+
+A successful event returns:
+
+```json
+{
+  "received": true
+}
+```
+
+The order is write-locked and the amount is compared numerically to its stored total. Amounts are in the same major
+currency units as `order.total`, with at most two decimal places. The transaction records `paid_at` only if it was
+previously absent and inserts a durable `payment_events` receipt. The event ID is the primary key. Both operations
+commit or roll back together.
+
+| Delivery                                             | Result                                                      |
+|------------------------------------------------------|-------------------------------------------------------------|
+| New valid event, matching amount and existing order  | `200` and a committed receipt                               |
+| Repeated event ID, including a fresh valid signature | `409 PAYMENT_EVENT_REPLAY`, no repeated payment effect      |
+| Amount differs from the stored total                 | `409 PAYMENT_AMOUNT_MISMATCH`, no receipt or payment change |
+| Unknown order                                        | `404`, no receipt                                           |
+| Correct signature but malformed/invalid payload      | `400`                                                       |
+| Invalid or expired signature                         | `401`, no processing                                        |
+
+Failed processing does not consume an event ID, so a corrected and correctly signed retry can succeed. The database
+primary key and a transactional conflict check protect deduplication across concurrent requests and application
+instances. A race reusing one event ID for two orders cannot leave both orders paid.
+
+Distinct valid event IDs for an already-paid order are recorded as separate confirmations without changing the original
+payment timestamp or applying the payment state again. The webhook does not automatically accept or prepare an order:the
+owning restaurant must still request ACCEPTED through the status API. A late confirmation is recorded for a cancelled
+order without reopening it.
+
+### Local mock-provider script
+
+Python 3's standard library is used only for the mock-provider helper. No Python packages are required by the backend or
+script.
+
+In the terminal carrying the existing JWT key, start the API with:
+
+```bash
+export PAYMENT_WEBHOOK_SECRET='whsec_aiopen_r2_test'
+EVAL_ENABLED=true ./mvnw spring-boot:run
+```
+
+Provision actors and create an order through `/docs`. In another terminal, send a matching payment:
+
+```bash
+python3 scripts/send_payment_webhook.py <order-UUID> 250.00 --event-id evt_demo_001
+```
+
+The script constructs JSON with a numeric amount, signs the exact bytes using the evaluator formula, and sends those
+same bytes. It prints the HTTP status and response. Rerunning that command with the same event ID returns the expected
+`409` replay rejection; the script exits nonzero for non-2xx responses.
+
+The helper uses the published mock secret by default. If you override it, supply the same `PAYMENT_WEBHOOK_SECRET` to
+the helper process and API process. Use `--base-url https://your-deployment.example` to target a deployment.
+
+After a successful payment, authorize as the order's restaurant in `/docs` and request ACCEPTED, then READY. That
+creates the durable dispatch job consumed in M4.
 
 ## Admin provisioning
 
@@ -286,6 +387,7 @@ runner rejects HTTP server mode.
 | `POST /api/orders`             | CUSTOMER JWT and Idempotency-Key                                |
 | `GET /api/orders/{id}`         | Owning customer, order restaurant or admin                      |
 | `POST /api/orders/{id}/status` | Role, order ownership or rider assignment, and legal transition |
+| `POST /api/payments/webhook`   | Provider HMAC signature and timestamp; no JWT                   |
 | `GET /api/auth/me`             | Any valid actor JWT                                             |
 | `GET /api/actors/{actorId}`    | The actor itself or an admin                                    |
 
