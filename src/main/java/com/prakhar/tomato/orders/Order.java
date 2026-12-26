@@ -40,7 +40,33 @@ public class Order {
     @Column(name = "request_fingerprint", nullable = false, length = 64, updatable = false)
     private String requestFingerprint;
 
+    @Column(name = "paid_at")
+    private Instant paidAt;
+
+    @Column(name = "assigned_rider_id")
+    private UUID assignedRiderId;
+
+    @Column(name = "status_changed_at", nullable = false)
+    private Instant statusChangedAt;
+
     protected Order() {
+    }
+
+    void changeStatus(OrderStatus target, Instant changedAt) {
+        this.status = target;
+        this.statusChangedAt = changedAt;
+    }
+
+    public Instant getPaidAt() {
+        return paidAt;
+    }
+
+    public UUID getAssignedRiderId() {
+        return assignedRiderId;
+    }
+
+    public Instant getStatusChangedAt() {
+        return statusChangedAt;
     }
 
     public UUID getId() {
