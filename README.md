@@ -17,9 +17,10 @@ Spring Boot backend for order dispatch and live tracking, built incrementally ag
 - Rider location ingestion, Redis GEO radius searches and 60-second offline detection.
 - Asynchronous dispatch, capacity reservations, 30-second offers and rider assignment.
 - Customer-only live order tracking with Server-Sent Events and an updated delivery ETA.
+- AI support through cloud tool calls, owned order snapshots and operational delay classifications.
 - OpenAPI JSON at `/v3/api-docs` and Swagger UI through `/docs`.
 
-AI support is the next milestone.
+M1–M7 have local implementations. Deployment and evaluator verification remain.
 
 ## Local setup
 
@@ -685,6 +686,128 @@ Run `./mvnw -Dtest=DeliveryEtaTests,OrderTrackingTests test` with PostgreSQL and
 authorization, assignment, movement, offline recovery, Redis failure, subscriber isolation, terminal events,
 JWT expiry and the OpenAPI schema. The stream tests use a real HTTP connection. Run `./mvnw test` for the full suite.
 
+## Order support and delay classification
+
+`POST /api/support/ask` requires the owning customer's JWT. The request identifies the order and supplies a
+question of 1 to 500 characters with at least one non-whitespace character. Ask where the order is or why it
+is taking time. The customer identity comes from the validated JWT.
+
+```json
+{
+  "order_id": "<order UUID>",
+  "question": "Why is my order late?"
+}
+```
+
+The cloud provider is Groq, using the configurable `openai/gpt-oss-20b` model hosted there. Groq publishes a
+Free plan with quotas. Confirm the selected model's actual limits in your account's
+[Limits page](https://console.groq.com/settings/limits). The published limits and model availability may change.
+See [Groq's rate limits](https://console.groq.com/docs/rate-limits) and
+[tool-calling documentation](https://console.groq.com/docs/tool-use/overview).
+
+Create a key in the [Groq Console](https://console.groq.com/keys) using the Free plan. In your API terminal,
+set it through the environment and start the application using the existing JWT signing key.
+
+```bash
+export GROQ_API_KEY='<your Groq API key>'
+EVAL_ENABLED=true ./mvnw spring-boot:run
+```
+
+Keep the key out of source control. No OpenAI API key is used. The model's `openai/` prefix identifies the
+hosted model, while requests go to Groq. Application startup and other endpoints work without a Groq key.
+Support requests then return `503 SUPPORT_AI_NOT_CONFIGURED` until a key is configured and the API restarted.
+
+Use the owning customer token and order ID in a second terminal.
+
+```bash
+curl -i -X POST http://localhost:8080/api/support/ask \
+  -H "Authorization: Bearer $CUSTOMER_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d "{\"order_id\":\"$ORDER_ID\",\"question\":\"Where is my order?\"}"
+```
+
+The successful JSON response has `answer`, `order`, `delay`, `tool_calls` and `tracking_url` fields. `order`
+contains the stored `id`, `status`, `total`, payment confirmation, assignment and status-change time, plus
+offer evidence and rider location availability. `observed_at` is the database observation time. Rider position
+is read separately from Redis afterward, with its own timestamps. Terminal snapshots omit the rider ID and
+live coordinates. `tracking_url` points to the existing SSE endpoint for location and delivery ETA updates.
+
+The following example illustrates an observed classification while a prepared order has no rider assignment.
+
+```json
+{
+  "reason": "RIDER_ASSIGNMENT_PENDING",
+  "explanation": "The food is ready and is waiting for a rider assignment.",
+  "age_in_status_seconds": 120,
+  "lateness": "UNKNOWN"
+}
+```
+
+The service checks order ownership before contacting Groq. The model receives the question and three function
+definitions. It must request exactly one registered function with empty arguments. The application binds the
+order and customer IDs itself. Model arguments cannot change identity, choose another order or supply SQL.
+
+| Tool | Behavior |
+|---|---|
+| `get_order_status` | Read an owned order and format its status, assignment and latest available rider position. |
+| `explain_order_delay` | Read the same authorized facts and explain the observed stage, blocker and elapsed stage time. |
+| `unsupported_question` | Return an explicit unsupported-question error for unrelated requests. |
+
+There is one model request per support question. The application executes the selected read-only function,
+reads fresh facts after the provider responds and formats the verified tool result directly as the answer.
+It does not use the provider's free-form text as an order answer or send the tool result back for another
+generated response. This keeps all returned order statuses, amounts and operational reasons tied to stored facts.
+Only the question and function definitions are sent to Groq. The application does not automatically send order
+IDs, customer IDs, coordinates or database rows to the provider. Question text supplied by the caller is sent.
+
+| Stored evidence | Operational reason |
+|---|---|
+| PLACED with no payment confirmation | `PAYMENT_PENDING` |
+| PLACED with payment confirmed | `RESTAURANT_ACCEPTANCE_PENDING` |
+| ACCEPTED and not READY | `PREPARATION_PENDING` |
+| READY, unassigned, with an unexpired pending offer | `RIDER_ACCEPTANCE_PENDING` |
+| READY and unassigned, with no live offer | `RIDER_ASSIGNMENT_PENDING` |
+| READY and assigned | `PICKUP_PENDING` |
+| PICKED_UP | `DELIVERY_IN_PROGRESS` |
+| Active assignment with no fresh rider position | `RIDER_LOCATION_STALE` |
+| Active assignment with an unavailable location store | `LOCATION_UNAVAILABLE` |
+| DELIVERED or CANCELLED | `COMPLETED` or `CANCELLED` |
+
+Each response includes a machine-readable reason for operations, and a structured application log records
+the order ID, selected tool, reason, stage age and lateness value. Offline and unavailable location conditions
+take precedence over pickup/delivery stage reasons. Terminal statuses take precedence over location conditions.
+
+Orders have no promised delivery deadline. `age_in_status_seconds` measures time in the current status.
+`lateness` remains UNKNOWN. The response does not infer traffic, restaurant overload or an absence of available
+riders from elapsed time. Recorded expired offers can be reported as evidence of an earlier offer timeout.
+
+| Failure | HTTP status and error code |
+|---|---|
+| Invalid request | `400 VALIDATION_ERROR` or `400 BAD_REQUEST` |
+| Unsupported question | `400 SUPPORT_QUESTION_UNSUPPORTED` |
+| Missing, invalid or expired JWT | `401 UNAUTHORIZED` |
+| Restaurant, rider or admin role | `403 FORBIDDEN` |
+| Missing order or another customer's order | `404 NOT_FOUND` |
+| Missing, malformed, unknown or excessive tool calls | `502 SUPPORT_AI_INVALID_RESPONSE` |
+| Missing provider key | `503 SUPPORT_AI_NOT_CONFIGURED` |
+| Provider quota exhausted | `503 SUPPORT_AI_RATE_LIMITED` |
+| Provider unavailable | `503 SUPPORT_AI_UNAVAILABLE` |
+| Provider timeout | `504 SUPPORT_AI_TIMEOUT` |
+
+Errors use the existing JSON envelope and request ID. Provider bodies and credentials are excluded from errors.
+Requests have a 10-second provider timeout by default, and automatic retries are disabled. Quota exhaustion
+does not produce a fabricated successful answer. The Free plan is a demo allowance, so confirm remaining quota
+before the evaluator run. The application does not automatically upgrade to a paid plan.
+
+The configuration is under `app.support.ai`. Set `GROQ_API_KEY` for the key, `SUPPORT_AI_MODEL` for a compatible
+tool-capable model, and `SUPPORT_AI_ENDPOINT` for the full provider URL. Endpoint overrides are server-side
+configuration and are used by tests to target the local provider simulation.
+
+Run `./mvnw -Dtest=DelayClassifierTests,GroqToolClientTests,SupportEndpointTests test` for the support checks,
+or `./mvnw test` for the full suite. These tests use a local HTTP provider simulation with dummy credentials.
+Integration checks use real PostgreSQL and Redis with isolated fixtures. They consume no cloud API quota.
+After setting a real key, manually check both supported questions against the live deployment.
+
 ## Admin provisioning
 
 In a private operator terminal with the same database and signing-key environment, create an admin and obtain its JWT:
@@ -714,6 +837,7 @@ runner rejects HTTP server mode.
 | `GET /api/riders/{id}/location`                 | The rider itself or an admin                                    |
 | `GET /api/riders/{id}/offers`                   | RIDER JWT matching the path ID                                  |
 | `POST /api/riders/{id}/offers/{offerId}/accept` | Matching rider, owned live offer and fresh location             |
+| `POST /api/support/ask`                        | Owning customer JWT, question and order ID                       |
 | `GET /api/auth/me`                              | Any valid actor JWT                                             |
 | `GET /api/actors/{actorId}`                     | The actor itself or an admin                                    |
 
