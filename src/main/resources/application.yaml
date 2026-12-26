@@ -25,3 +25,14 @@ spring:
 
   flyway:
     enabled: true
+
+springdoc:
+  api-docs:
+    path: /v3/api-docs
+  swagger-ui:
+    path: /docs
+    disable-swagger-default-url: true
+    persist-authorization: false
+  paths-to-match:
+    - /api/**
+  override-with-generic-response: false
