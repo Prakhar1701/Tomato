@@ -12,9 +12,10 @@ Spring Boot backend for order dispatch and live tracking, built incrementally ag
 - Operator-only admin provisioning command.
 - Customer order creation with PostgreSQL-enforced idempotency.
 - Order retrieval scoped to the customer, restaurant or admin role.
+- Legal order transitions, role-specific cancellation and durable READY dispatch jobs.
 - OpenAPI JSON at `/v3/api-docs` and Swagger UI through `/docs`.
 
-Order status transitions, payments, live location ingestion, asynchronous dispatch, tracking and AI
+Payments, live location ingestion, the asynchronous dispatch worker, tracking and AI
 support are subsequent milestones.
 
 ## Local setup
@@ -157,7 +158,7 @@ and retrieves the committed winner. A preliminary lookup is only a retry optimiz
 
 POST retries replay the original creation response, including `status: PLACED`, even if the stored order later changes
 state. `GET /api/orders/{id}` returns the current stored state. The order starts at `PLACED`; payment
-processing, status transitions and dispatch are subsequent checkpoints.
+processing and the dispatch worker are subsequent checkpoints.
 
 The two parallel-request integration checks use committed fixtures, a start barrier, separate HTTP requests and database
 transactions, and clean up their own fixture data afterward.
@@ -195,6 +196,73 @@ The GET response reports current state; a repeated POST continues to replay its 
 idempotency keys and request fingerprints are excluded from the GET response. Assigned-rider reads will be introduced
 with dispatch in M4.
 
+## Order status transitions and cancellation
+
+`POST /api/orders/{id}/status` requires a JWT and a body containing the target status. It does not require
+`Idempotency-Key`.
+
+```json
+{
+  "status": "READY"
+}
+```
+
+A successful transition or authorized same-state retry returns `200` with the current `id`, `status` and `total`.
+
+| Caller                     | Allowed transition                   | Prerequisite                           |
+|----------------------------|--------------------------------------|----------------------------------------|
+| Owning restaurant          | `PLACED -> ACCEPTED`                 | Stored successful payment confirmation |
+| Owning restaurant          | `ACCEPTED -> READY`                  | Normal forward progression             |
+| Assigned rider             | `READY -> PICKED_UP`                 | Stored rider assignment                |
+| Assigned rider             | `PICKED_UP -> DELIVERED`             | Same assigned rider                    |
+| Owning customer            | `PLACED/ACCEPTED -> CANCELLED`       | Before READY                           |
+| Owning restaurant or admin | `PLACED/ACCEPTED/READY -> CANCELLED` | Before pickup                          |
+
+Admin permissions are limited to cancellation here. Admins cannot bypass payment, preparation or delivery rules.
+`DELIVERED` and `CANCELLED` are terminal: they cannot change to another status. An authorized repeat of the current
+target status is a no-op and does not change the status timestamp or enqueue another job. Role permission is checked
+before treating a request as a retry.
+
+Status updates load an owner-scoped row using a pessimistic write lock. The lock is held through the transaction, so
+concurrent requests validate the latest committed state in sequence. Unrelated customers, restaurants and riders get the
+same `404` as a missing order. An owner whose role cannot request the target receives `403`.
+
+Illegal transitions return `409 INVALID_ORDER_TRANSITION`; customer cancellation at READY returns
+`409 CANCELLATION_NOT_ALLOWED`; acceptance without successful payment returns `409 PAYMENT_REQUIRED`. Malformed JSON,
+unknown status values and invalid UUIDs return `400`. Errors retain the shared envelope and request ID.
+
+### Payment and assignment prerequisites
+
+V4 adds `paid_at`, `assigned_rider_id` and `status_changed_at` to orders. The status request accepts only `status`;
+request fields cannot supply payment confirmation or assign a rider. Database constraints also require payment before
+accepted/prepared/delivery states and an assigned rider for pickup and delivery.
+
+M6 will write payment confirmation after verifying the signed webhook. M4 will write assignments through safe offer
+acceptance. Until those modules are built, new orders remain unpaid and unassigned; acceptance returns
+`PAYMENT_REQUIRED`, and unassigned riders cannot perform delivery actions. Integration fixtures set these prerequisites
+only in test code. The existing GET rider policy will be extended when assigned-rider reads are introduced in M4.
+
+`status_changed_at` records actual transitions and is preserved on no-op retries. The assigned rider association is
+retained for delivery history; future capacity accounting must count active work rather than every historical
+assignment.
+
+### Durable dispatch handoff
+
+A new transition to READY stores one row in `dispatch_jobs` in the same PostgreSQL transaction as the order change.
+`DispatchQueue.enqueue` requires an existing transaction. A queue write failure rolls back the order update, timestamp
+and job together. The order ID is the queue row's primary key, preventing duplicate READY jobs.
+
+This is the queue producer; the M4 worker will consume pending rows with `processed_at IS NULL`. The partial pending-job
+index supports that scan. No rider matching runs in the HTTP request.
+
+An order may be cancelled after its READY job is stored. A pending job does not prove that an order is still
+dispatchable: the worker must lock/recheck order state before making offers and skip cancelled orders. M4 will also add
+cancellation handling for active offers and capacity reservations.
+
+The status integration tests cover permission and prerequisite failures, terminal states, cancellation windows, no-op
+retries, real database constraints and rollback after an actual queue insert. Parallel tests check repeated READY
+requests and cancellation racing with READY.
+
 ## Admin provisioning
 
 In a private operator terminal with the same database and signing-key environment, create an admin and obtain its JWT:
@@ -213,12 +281,13 @@ runner rejects HTTP server mode.
 
 ## Existing protected endpoints
 
-| Endpoint                    | Authorization                              |
-|-----------------------------|--------------------------------------------|
-| `POST /api/orders`          | CUSTOMER JWT and Idempotency-Key           |
-| `GET /api/orders/{id}`      | Owning customer, order restaurant or admin |
-| `GET /api/auth/me`          | Any valid actor JWT                        |
-| `GET /api/actors/{actorId}` | The actor itself or an admin               |
+| Endpoint                       | Authorization                                                   |
+|--------------------------------|-----------------------------------------------------------------|
+| `POST /api/orders`             | CUSTOMER JWT and Idempotency-Key                                |
+| `GET /api/orders/{id}`         | Owning customer, order restaurant or admin                      |
+| `POST /api/orders/{id}/status` | Role, order ownership or rider assignment, and legal transition |
+| `GET /api/auth/me`             | Any valid actor JWT                                             |
+| `GET /api/actors/{actorId}`    | The actor itself or an admin                                    |
 
 Errors use the same envelope, including validation field details and a request ID:
 

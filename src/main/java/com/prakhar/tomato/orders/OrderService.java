@@ -2,6 +2,7 @@ package com.prakhar.tomato.orders;
 
 import com.prakhar.tomato.actor.ActorRole;
 import com.prakhar.tomato.actor.ActorService;
+import com.prakhar.tomato.dispatch.DispatchQueue;
 import com.prakhar.tomato.orders.dto.CreateOrderRequest;
 import com.prakhar.tomato.orders.dto.CreateOrderResponse;
 import com.prakhar.tomato.orders.dto.OrderResponse;
@@ -16,6 +17,7 @@ import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.Instant;
 import java.util.HexFormat;
 import java.util.UUID;
 
@@ -24,11 +26,16 @@ public class OrderService {
     private final OrderRepository orders;
     private final ActorService actors;
     private final RestaurantService restaurants;
+    private final DispatchQueue dispatchQueue;
+    private final OrderTransitionPolicy transitions;
 
-    public OrderService(OrderRepository orders, ActorService actors, RestaurantService restaurants) {
+    public OrderService(OrderRepository orders, ActorService actors, RestaurantService restaurants,
+                        DispatchQueue dispatchQueue, OrderTransitionPolicy transitions) {
         this.orders = orders;
         this.actors = actors;
         this.restaurants = restaurants;
+        this.dispatchQueue = dispatchQueue;
+        this.transitions = transitions;
     }
 
     @PreAuthorize("hasRole('CUSTOMER') and #customerId.toString() == authentication.name")
@@ -69,6 +76,27 @@ public class OrderService {
             case RIDER -> throw new AccessDeniedException("Rider access requires an order assignment");
         };
         return OrderResponse.from(visible.orElseThrow(OrderNotFoundException::new));
+    }
+
+    @PreAuthorize("#actorId.toString() == authentication.name and hasRole(#role.name())")
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public OrderResponse updateStatus(UUID orderId, UUID actorId, ActorRole role, OrderStatus target) {
+        var scoped = switch (role) {
+            case CUSTOMER -> orders.findCustomerOrderForUpdate(orderId, actorId);
+            case RESTAURANT -> orders.findRestaurantOrderForUpdate(orderId, actorId);
+            case RIDER -> orders.findRiderOrderForUpdate(orderId, actorId);
+            case ADMIN -> orders.findOrderForUpdate(orderId);
+        };
+        Order order = scoped.orElseThrow(OrderNotFoundException::new);
+        transitions.validate(order, role, target);
+
+        if (order.getStatus() != target) {
+            order.changeStatus(target, Instant.now());
+            if (target == OrderStatus.READY) {
+                dispatchQueue.enqueue(order.getId());
+            }
+        }
+        return OrderResponse.from(order);
     }
 
     private CreateOrderResponse replay(Order order, String fingerprint) {

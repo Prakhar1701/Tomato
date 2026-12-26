@@ -5,6 +5,7 @@ import com.prakhar.tomato.common.error.ApiError;
 import com.prakhar.tomato.orders.dto.CreateOrderRequest;
 import com.prakhar.tomato.orders.dto.CreateOrderResponse;
 import com.prakhar.tomato.orders.dto.OrderResponse;
+import com.prakhar.tomato.orders.dto.UpdateOrderStatusRequest;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.media.Content;
 import io.swagger.v3.oas.annotations.media.Schema;
@@ -24,7 +25,7 @@ import java.util.UUID;
 
 @RestController
 @RequestMapping("/api/orders")
-@Tag(name = "Orders", description = "Order creation and retrieval")
+@Tag(name = "Orders", description = "Order creation, retrieval and status transitions")
 public class OrderController {
     private final OrderService orders;
 
@@ -51,6 +52,32 @@ public class OrderController {
     public OrderResponse get(@PathVariable("id") UUID orderId, @AuthenticationPrincipal Jwt jwt) {
         return orders.get(orderId, UUID.fromString(jwt.getSubject()),
                 ActorRole.valueOf(jwt.getClaimAsString("role")));
+    }
+
+    @Operation(summary = "Update order status", description = "The owning restaurant requests ACCEPTED or READY. "
+            + "The assigned rider requests PICKED_UP or DELIVERED. Customers may cancel PLACED or ACCEPTED orders; "
+            + "the order's restaurant and ADMIN may cancel through READY. Cancellation is rejected after pickup. "
+            + "Acceptance requires stored payment confirmation. Authorized repeats of the current status are no-ops. "
+            + "A new READY transition stores a durable dispatch job in the same transaction.")
+    @ApiResponses({
+            @ApiResponse(responseCode = "200", description = "Updated order, or an authorized no-op retry"),
+            @ApiResponse(responseCode = "400", description = "Invalid UUID, unknown status, missing status or malformed JSON",
+                    content = @Content(mediaType = "application/json", schema = @Schema(implementation = ApiError.class))),
+            @ApiResponse(responseCode = "401", description = "Missing, invalid or expired JWT",
+                    content = @Content(mediaType = "application/json", schema = @Schema(implementation = ApiError.class))),
+            @ApiResponse(responseCode = "403", description = "Role cannot request this target status",
+                    content = @Content(mediaType = "application/json", schema = @Schema(implementation = ApiError.class))),
+            @ApiResponse(responseCode = "404", description = "Order not found within the caller's ownership or assignment scope",
+                    content = @Content(mediaType = "application/json", schema = @Schema(implementation = ApiError.class))),
+            @ApiResponse(responseCode = "409", description = "Illegal transition, cancellation restriction or missing prerequisite",
+                    content = @Content(mediaType = "application/json", schema = @Schema(implementation = ApiError.class)))
+    })
+    @PostMapping(path = "/{id}/status", consumes = MediaType.APPLICATION_JSON_VALUE,
+            produces = MediaType.APPLICATION_JSON_VALUE)
+    public OrderResponse updateStatus(@PathVariable("id") UUID orderId, @AuthenticationPrincipal Jwt jwt,
+                                      @Valid @RequestBody UpdateOrderStatusRequest request) {
+        return orders.updateStatus(orderId, UUID.fromString(jwt.getSubject()),
+                ActorRole.valueOf(jwt.getClaimAsString("role")), request.status());
     }
 
     @Operation(summary = "Create an order", description = "Requires a CUSTOMER JWT and an Idempotency-Key header "

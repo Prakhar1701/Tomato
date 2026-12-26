@@ -3,6 +3,7 @@ package com.prakhar.tomato.common.error;
 import com.prakhar.tomato.actor.ActorNotFoundException;
 import com.prakhar.tomato.orders.IdempotencyConflictException;
 import com.prakhar.tomato.orders.OrderNotFoundException;
+import com.prakhar.tomato.orders.OrderStateConflictException;
 import com.prakhar.tomato.restaurants.RestaurantNotFoundException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -48,6 +49,11 @@ public class GlobalExceptionHandler {
     ResponseEntity<ApiError> idempotencyConflict(IdempotencyConflictException exception) {
         return respond(HttpStatus.CONFLICT,
                 ApiError.of("IDEMPOTENCY_CONFLICT", exception.getMessage()));
+    }
+
+    @ExceptionHandler(OrderStateConflictException.class)
+    ResponseEntity<ApiError> orderStateConflict(OrderStateConflictException exception) {
+        return respond(HttpStatus.CONFLICT, ApiError.of(exception.getCode(), exception.getMessage()));
     }
 
     @ExceptionHandler(AccessDeniedException.class)
