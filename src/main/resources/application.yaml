@@ -8,6 +8,11 @@ app:
     enabled: ${EVAL_ENABLED:false}
   admin-bootstrap:
     enabled: ${ADMIN_BOOTSTRAP_ENABLED:false}
+  rider-locations:
+    key-prefix: ${RIDER_LOCATION_KEY_PREFIX:tomato:riders}
+    cleanup-enabled: ${RIDER_LOCATION_CLEANUP_ENABLED:true}
+    cleanup-batch-size: 500
+    cleanup-interval-ms: 5000
   payments:
     webhook:
       secret: ${PAYMENT_WEBHOOK_SECRET:whsec_aiopen_r2_test}
@@ -21,6 +26,14 @@ spring:
     url: ${DB_URL:jdbc:postgresql://localhost:5432/tomato}
     username: ${DB_USER:tomato}
     password: ${DB_PASSWORD:tomato_local_password}
+
+  data:
+    redis:
+      url: ${REDIS_URL:redis://localhost:6379}
+      connect-timeout: 2s
+      timeout: 2s
+      repositories:
+        enabled: false
 
   jpa:
     hibernate:
