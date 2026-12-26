@@ -11,13 +11,14 @@ Spring Boot backend for order dispatch and live tracking, built incrementally ag
 - Flag-controlled evaluator actor provisioning, with rider capacity and initial coordinates persisted.
 - Operator-only admin provisioning command.
 - Customer order creation with PostgreSQL-enforced idempotency.
-- Order retrieval scoped to the customer, restaurant or admin role.
+- Order retrieval scoped to the customer, restaurant, assigned rider or admin.
 - Legal order transitions, role-specific cancellation and durable READY dispatch jobs.
 - Signed payment webhooks with timestamp checks, durable event deduplication and amount validation.
 - Rider location ingestion, Redis GEO radius searches and 60-second offline detection.
+- Asynchronous dispatch, capacity reservations, 30-second offers and rider assignment.
 - OpenAPI JSON at `/v3/api-docs` and Swagger UI through `/docs`.
 
-The asynchronous dispatch worker, customer tracking and AI support are subsequent milestones.
+Customer tracking and AI support are subsequent milestones.
 
 ## Local setup
 
@@ -158,8 +159,8 @@ uniqueness across concurrent requests and application instances. The following r
 and retrieves the committed winner. A preliminary lookup is only a retry optimization.
 
 POST retries replay the original creation response, including `status: PLACED`, even if the stored order later changes
-state. `GET /api/orders/{id}` returns the current stored state. The order starts at `PLACED`; payment
-confirmation is implemented below; the dispatch worker is a subsequent checkpoint.
+state. `GET /api/orders/{id}` returns the current stored state. The order starts at `PLACED`. Dispatch begins after
+payment, restaurant acceptance and a committed READY transition.
 
 The two parallel-request integration checks use committed fixtures, a start barrier, separate HTTP requests and database
 transactions, and clean up their own fixture data afterward.
@@ -183,19 +184,20 @@ transactions, and clean up their own fixture data afterward.
 | Order's restaurant             | Read an order placed with that restaurant         |
 | Admin                          | Read any order                                    |
 | Another customer or restaurant | `404`, using the same response as a missing order |
-| Rider                          | `403` until assignment support is implemented     |
+| Rider                          | Assigned orders only, otherwise `403`             |
 | Missing or invalid JWT         | `401`                                             |
 
 Customer and restaurant access is enforced in the database query, using both order ID and the caller's ownership ID. The
 caller ID and role come from the validated JWT. Query parameters cannot change that identity or role. The service also
 checks the supplied identity and role against the security context before querying.
 
-A missing order and an order outside the permitted scope both return `NOT_FOUND` with the message `Order not found`.
+For customer and restaurant reads, a missing order and an order outside the permitted scope both return `NOT_FOUND` with
+the message `Order not found`.
 This policy avoids confirming another customer's or restaurant's order exists. An invalid UUID returns `400`.
 
 The GET response reports current state; a repeated POST continues to replay its original creation response. Internal
-idempotency keys and request fingerprints are excluded from the GET response. Assigned-rider reads will be introduced
-with dispatch in M4.
+idempotency keys and request fingerprints are excluded from the GET response. The order includes `assigned_rider_id`once
+a rider accepts. Receiving an offer alone grants no order access.
 
 ## Order status transitions and cancellation
 
@@ -238,15 +240,13 @@ V4 adds `paid_at`, `assigned_rider_id` and `status_changed_at` to orders. The st
 request fields cannot supply payment confirmation or assign a rider. Database constraints also require payment before
 accepted/prepared/delivery states and an assigned rider for pickup and delivery.
 
-The M6 webhook writes payment confirmation after verifying its signature and amount. M4 will write assignments through
-safe offer acceptance. New orders remain unpaid until the signed webhook succeeds; acceptance returns `PAYMENT_REQUIRED`
-before that confirmation. Unassigned riders cannot perform delivery actions. Integration fixtures set these
-prerequisites only in test code. The existing GET rider policy will be extended when assigned-rider reads are introduced
-in M4.
+The signed payment webhook writes payment confirmation after verifying the signature and amount. Order acceptance
+requires successful payment. Rider acceptance of a dispatch offer assigns the rider and keeps the order READY.
+The assigned rider then requests PICKED_UP and DELIVERED.
 
-`status_changed_at` records actual transitions and is preserved on no-op retries. The assigned rider association is
-retained for delivery history; future capacity accounting must count active work rather than every historical
-assignment.
+`status_changed_at` records actual transitions and is preserved on no-op retries and rider assignment.
+The assigned rider ID remains in order history after delivery or cancellation. Only assigned READY and PICKED_UP
+orders count toward active work.
 
 ### Durable dispatch handoff
 
@@ -254,12 +254,9 @@ A new transition to READY stores one row in `dispatch_jobs` in the same PostgreS
 `DispatchQueue.enqueue` requires an existing transaction. A queue write failure rolls back the order update, timestamp
 and job together. The order ID is the queue row's primary key, preventing duplicate READY jobs.
 
-This is the queue producer; the M4 worker will consume pending rows with `processed_at IS NULL`. The partial pending-job
-index supports that scan. No rider matching runs in the HTTP request.
-
-An order may be cancelled after its READY job is stored. A pending job does not prove that an order is still
-dispatchable: the worker must lock/recheck order state before making offers and skip cancelled orders. M4 will also add
-cancellation handling for active offers and capacity reservations.
+The background worker polls committed jobs with `processed_at IS NULL` whose `next_attempt_at` is due.
+It checks the current order status and claim token after looking up nearby riders. Cancellation finishes the
+job and invalidates any pending offer in the same PostgreSQL transaction as the status change.
 
 The status integration tests cover permission and prerequisite failures, terminal states, cancellation windows, no-op
 retries, real database constraints and rollback after an actual queue insert. Parallel tests check repeated READY
@@ -362,7 +359,7 @@ The helper uses the published mock secret by default. If you override it, supply
 the helper process and API process. Use `--base-url https://your-deployment.example` to target a deployment.
 
 After a successful payment, authorize as the order's restaurant in `/docs` and request ACCEPTED, then READY. That
-creates the durable dispatch job consumed in M4.
+creates the durable dispatch job consumed by the background worker.
 
 ## Rider locations and offline detection
 
@@ -454,7 +451,7 @@ pretending a ping succeeded.
 
 An internal nearby search uses GEOSEARCH with a radius, ascending distance and freshness filtering. It filters stale
 candidates before returning results, without a raw nearest-N limit that could hide an online rider behind stale ones.
-The result contains online riders; M4 must check and reserve capacity in PostgreSQL before offering/assigning work.
+The worker checks and reserves capacity in PostgreSQL before sending an offer.
 Ingestion does not run dispatch or consume the durable queue in an HTTP request.
 
 ### Offline timing and cleanup
@@ -488,6 +485,110 @@ Manual check: provision a rider, authorize with that rider's JWT at `/docs`, sen
 Stop pings for at least 60 seconds, then read again; `online` must be false. Send a fresh ping to bring it online again.
 There is no new Flyway migration in M3.
 
+## Dispatch worker and rider offers
+
+The same Spring Boot deployment runs an HTTP API and a scheduled worker. The PostgreSQL `dispatch_jobs` table is
+the durable queue. Redis provides the latest online locations. The READY endpoint commits a queue row with the
+order status and returns. The location endpoint only updates the rider position. Matching runs on the scheduler.
+
+### Try the two rider endpoints
+
+1. Enable the evaluator hook and provision two riders, a restaurant and a customer near the same point.
+2. For each rider, send a live location ping every five seconds with that rider's JWT. Initial profile coordinates
+   alone do not create online presence. Put rider A closer to the restaurant than rider B.
+3. Create an order, send its signed payment, then request ACCEPTED and READY with the restaurant JWT.
+4. Poll the following endpoint as rider A. An empty list is normal before the worker runs.
+
+```bash
+curl -sS "http://localhost:8080/api/riders/$RIDER_ID/offers" -H "Authorization: Bearer $RIDER_TOKEN"
+```
+
+```json
+{
+  "offers": [
+    {
+      "offer_id": "<offer UUID>",
+      "order_id": "<order UUID>"
+    }
+  ]
+}
+```
+
+Only the rider whose JWT matches the path can list or accept their offers. A successful list always contains
+the `offers` array. Expired, accepted and cancelled offers disappear. Accept a listed offer without a request body.
+
+```bash
+curl -i -X POST "http://localhost:8080/api/riders/$RIDER_ID/offers/$OFFER_ID/accept" -H "Authorization: Bearer $RIDER_TOKEN"
+```
+
+```json
+{
+  "id": "<order UUID>",
+  "status": "READY",
+  "total": 250.00,
+  "assigned_rider_id": "<rider UUID>"
+}
+```
+
+A successful acceptance returns 200. To verify timeout, leave a second order's offer unanswered for 30 seconds
+while both riders keep sending pings. The expired ID cannot be accepted. The next eligible rider gets a new ID
+on the next worker pass. Use the assigned rider JWT for PICKED_UP and DELIVERED through the order status API.
+
+| Situation                                            | Result                                                            |
+|------------------------------------------------------|-------------------------------------------------------------------|
+| Missing or invalid JWT                               | 401                                                               |
+| Wrong role or a different rider ID in the URL        | 403                                                               |
+| Unknown offer or an offer owned by another rider     | 404                                                               |
+| Expired offer, including before the next worker pass | 409 OFFER_EXPIRED                                                 |
+| Cancellation or repeated acceptance                  | 409 OFFER_CLOSED                                                  |
+| Offline at acceptance                                | 409 RIDER_OFFLINE, send a fresh ping while the offer remains open |
+| Capacity conflict                                    | 409 RIDER_AT_CAPACITY                                             |
+| Redis unavailable during acceptance                  | 503 LOCATION_STORE_UNAVAILABLE                                    |
+
+### Queue, timeouts and recovery
+
+Flyway V6 adds a due time and a claim token to each job. PostgreSQL selects one due row using
+`FOR UPDATE SKIP LOCKED` and records a unique token with a ten-second lease. The worker commits the claim
+before looking up online riders around the restaurant in Redis. The matching transaction locks the order,
+validates the claim and verifies the order is still unassigned and READY. A later worker can recover an abandoned
+lease. The old token cannot publish an offer or reschedule a newer attempt.
+
+The default search radius is 5,000 metres. Within the radius the nearest eligible rider who has not yet had
+an offer for this order is preferred. After everyone has had a turn, the worker rotates through previous
+candidates by oldest expiry, with a five-second cooldown after a timeout. Each new offer gets a new ID.
+If no rider is available or a capacity race was lost, the job becomes due again in one second. A Redis failure
+also defers the job. A worker crash leaves the lease to expire.
+
+A pending offer and its job's next due time are committed together. The worker returns immediately and polls other
+jobs. At the deadline, expired offers stop appearing in GET and stop consuming capacity even if the worker is
+delayed. The worker marks the previous offer EXPIRED before inserting a replacement. PostgreSQL wall-clock time
+is checked again in the final conditional acceptance update after any lock waits. The deadline itself is excluded.
+
+### Concurrency rules
+
+- The order row lock serializes matching, acceptance, status changes and cancellation for one order. A partial
+  unique index allows at most one PENDING or ACCEPTED offer per order. The assigned rider is stored on the order.
+- Every new reservation locks the rider profile and counts usage again in a separate READ COMMITTED statement.
+  That count sees transactions that committed while the worker waited. A candidate list is only a starting point.
+- Usage equals unexpired pending offers plus assigned orders in READY or PICKED_UP. Accepting converts one existing
+  reservation into one assignment. A rider with zero spare places may accept their own reserved offer.
+- Accepting the offer, writing the rider ID and finishing the job share a transaction. An error rolls back all
+  three. Cancellation closes pending offers. Delivery or cancellation releases capacity through the order status.
+
+The scheduler is enabled in servlet mode by default. Set `DISPATCH_WORKER_ENABLED=false` to stop polling in a given
+instance. At least one deployed instance needs polling enabled. Set `DISPATCH_RADIUS_METERS` to change the radius.
+The worker processes up to 32 jobs per pass with a 250 ms delay between passes. Spring's scheduler has two threads
+so location cleanup can run while dispatch is busy. Redis GEO location observations are snapshots. The rider
+must still be online when requesting acceptance. PostgreSQL is authoritative for the reservation and assignment.
+
+### Integration tests
+
+Run `./mvnw -Dtest=DispatchIntegrationTests,DispatchSchedulerTests test` with PostgreSQL and Redis running.
+The database user needs permission to create a temporary schema. Each dispatch test context gets a random
+schema and Redis prefix so it cannot poll development jobs. Test cleanup removes these fixtures. The regular test
+configuration disables polling. The scheduler test explicitly enables it and waits for a committed READY job to
+produce an offer. Other tests advance fixture deadlines and run worker attempts explicitly for deterministic races.
+
 ## Admin provisioning
 
 In a private operator terminal with the same database and signing-key environment, create an admin and obtain its JWT:
@@ -506,16 +607,18 @@ runner rejects HTTP server mode.
 
 ## Existing protected endpoints
 
-| Endpoint                         | Authorization                                                   |
-|----------------------------------|-----------------------------------------------------------------|
-| `POST /api/orders`               | CUSTOMER JWT and Idempotency-Key                                |
-| `GET /api/orders/{id}`           | Owning customer, order restaurant or admin                      |
-| `POST /api/orders/{id}/status`   | Role, order ownership or rider assignment, and legal transition |
-| `POST /api/payments/webhook`     | Provider HMAC signature and timestamp; no JWT                   |
-| `POST /api/riders/{id}/location` | RIDER JWT matching the path ID                                  |
-| `GET /api/riders/{id}/location`  | The rider itself or an admin                                    |
-| `GET /api/auth/me`               | Any valid actor JWT                                             |
-| `GET /api/actors/{actorId}`      | The actor itself or an admin                                    |
+| Endpoint                                        | Authorization                                                   |
+|-------------------------------------------------|-----------------------------------------------------------------|
+| `POST /api/orders`                              | CUSTOMER JWT and Idempotency-Key                                |
+| `GET /api/orders/{id}`                          | Customer, order restaurant, assigned rider or admin             |
+| `POST /api/orders/{id}/status`                  | Role, order ownership or rider assignment, and legal transition |
+| `POST /api/payments/webhook`                    | Provider HMAC signature and timestamp; no JWT                   |
+| `POST /api/riders/{id}/location`                | RIDER JWT matching the path ID                                  |
+| `GET /api/riders/{id}/location`                 | The rider itself or an admin                                    |
+| `GET /api/riders/{id}/offers`                   | RIDER JWT matching the path ID                                  |
+| `POST /api/riders/{id}/offers/{offerId}/accept` | Matching rider, owned live offer and fresh location             |
+| `GET /api/auth/me`                              | Any valid actor JWT                                             |
+| `GET /api/actors/{actorId}`                     | The actor itself or an admin                                    |
 
 Errors use the same envelope, including validation field details and a request ID:
 

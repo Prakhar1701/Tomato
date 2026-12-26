@@ -35,8 +35,8 @@ public class OrderController {
 
     @Operation(summary = "Get an order", description = "Returns the current stored status and total. "
             + "A CUSTOMER can read their own orders; a RESTAURANT can read orders placed with that restaurant; "
-            + "ADMIN can read any order. Missing orders and orders outside the caller's scope return the same 404. "
-            + "Rider reads require assignment support, which is a later checkpoint.")
+            + "ADMIN can read any order. Customer and restaurant scope mismatches return 404. "
+            + "A rider can only read an assigned order. Other rider reads return 403.")
     @ApiResponses({
             @ApiResponse(responseCode = "200", description = "Current order state"),
             @ApiResponse(responseCode = "400", description = "Invalid order UUID",

@@ -58,6 +58,13 @@ public class Order {
         }
     }
 
+    public void assignRider(UUID riderId) {
+        if (status != OrderStatus.READY || assignedRiderId != null || riderId == null) {
+            throw new IllegalStateException("Only an unassigned READY order can receive a rider");
+        }
+        assignedRiderId = riderId;
+    }
+
     void changeStatus(OrderStatus target, Instant changedAt) {
         this.status = target;
         this.statusChangedAt = changedAt;

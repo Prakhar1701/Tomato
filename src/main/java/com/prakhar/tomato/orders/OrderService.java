@@ -65,7 +65,7 @@ public class OrderService {
         return replay(stored, fingerprint);
     }
 
-    @PreAuthorize("hasAnyRole('CUSTOMER', 'RESTAURANT', 'ADMIN') "
+    @PreAuthorize("hasAnyRole('CUSTOMER', 'RESTAURANT', 'ADMIN', 'RIDER') "
             + "and #actorId.toString() == authentication.name and hasRole(#role.name())")
     @Transactional(readOnly = true)
     public OrderResponse get(UUID orderId, UUID actorId, ActorRole role) {
@@ -73,7 +73,13 @@ public class OrderService {
             case CUSTOMER -> orders.findByIdAndCustomerId(orderId, actorId);
             case RESTAURANT -> orders.findByIdAndRestaurantId(orderId, actorId);
             case ADMIN -> orders.findById(orderId);
-            case RIDER -> throw new AccessDeniedException("Rider access requires an order assignment");
+            case RIDER -> {
+                var assigned = orders.findByIdAndAssignedRiderId(orderId, actorId);
+                if (assigned.isEmpty()) {
+                    throw new AccessDeniedException("Rider access requires an order assignment");
+                }
+                yield assigned;
+            }
         };
         return OrderResponse.from(visible.orElseThrow(OrderNotFoundException::new));
     }
@@ -94,6 +100,8 @@ public class OrderService {
             order.changeStatus(target, Instant.now());
             if (target == OrderStatus.READY) {
                 dispatchQueue.enqueue(order.getId());
+            } else if (target == OrderStatus.CANCELLED) {
+                dispatchQueue.cancel(order.getId());
             }
         }
         return OrderResponse.from(order);

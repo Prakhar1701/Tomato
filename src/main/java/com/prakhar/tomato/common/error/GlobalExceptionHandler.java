@@ -1,6 +1,7 @@
 package com.prakhar.tomato.common.error;
 
 import com.prakhar.tomato.actor.ActorNotFoundException;
+import com.prakhar.tomato.dispatch.OfferException;
 import com.prakhar.tomato.orders.IdempotencyConflictException;
 import com.prakhar.tomato.orders.OrderNotFoundException;
 import com.prakhar.tomato.orders.OrderStateConflictException;
@@ -63,6 +64,11 @@ public class GlobalExceptionHandler {
     ResponseEntity<ApiError> paymentWebhookFailure(PaymentWebhookException exception) {
         return respond(exception.getStatus(),
                 ApiError.of(exception.getCode(), exception.getMessage(), exception.getFields()));
+    }
+
+    @ExceptionHandler(OfferException.class)
+    ResponseEntity<ApiError> offerFailure(OfferException exception) {
+        return respond(exception.getStatus(), ApiError.of(exception.getCode(), exception.getMessage()));
     }
 
     @ExceptionHandler(RiderNotFoundException.class)
