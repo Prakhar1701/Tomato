@@ -6,6 +6,8 @@ app:
     secret-base64: ${JWT_SECRET_BASE64}
   eval:
     enabled: ${EVAL_ENABLED:false}
+  admin-bootstrap:
+    enabled: ${ADMIN_BOOTSTRAP_ENABLED:false}
 
 spring:
   application:
