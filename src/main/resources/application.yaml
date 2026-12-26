@@ -4,6 +4,8 @@ app:
     audience: tomato-api
     ttl-seconds: 3600
     secret-base64: ${JWT_SECRET_BASE64}
+  eval:
+    enabled: ${EVAL_ENABLED:false}
 
 spring:
   application:
