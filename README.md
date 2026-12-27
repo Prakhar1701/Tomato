@@ -2,6 +2,82 @@
 
 Spring Boot backend for order dispatch and live tracking, built incrementally against the assignment contract.
 
+## Submission guide and feature status
+
+Public API: [https://tomato-l1vj.onrender.com](https://tomato-l1vj.onrender.com)
+
+Interactive docs: [Swagger UI](https://tomato-l1vj.onrender.com/docs).
+Specification: [OpenAPI JSON](https://tomato-l1vj.onrender.com/v3/api-docs).
+
+The backend has implementations for M1–M7, dispatch-race integration tests (G1) and the API simulator (G2).
+Historical local verification at `9c2cb58` passed 417 Java tests and 19 Python tests. These results are local,
+not a successful deployed load benchmark. Deployment configuration is committed at `e57e65f`.
+
+Status as reported on 27 December 2026: Render deployment is Live and both documentation endpoints work.
+Cloud simulator runs have reached payment, READY, rider assignment and pickup, but none has completed delivery
+successfully. Intermittent request stalls remain under investigation. A geographically isolated one-order run
+had no foreign offers and 4.506-second READY-to-accept time, but later timed out on the offers endpoint.
+This is not a passing end-to-end result. The 100-rider/300-order/two-minute target remains unverified.
+
+| Feature                                                         | Status                                                                            |
+|-----------------------------------------------------------------|-----------------------------------------------------------------------------------|
+| M1–M7                                                           | Implemented with local tests; deployed end-to-end verification incomplete.        |
+| G1 dispatch races                                               | Implemented and locally tested.                                                   |
+| G2 200-order/100-rider simulator                                | Implemented and locally tested.                                                   |
+| Capacity two                                                    | Implemented and exercised.                                                        |
+| Coordinated route batching, surge assignment, app rate limiting | Not implemented.                                                                  |
+| Public documentation                                            | Working as reported by the developer. Incognito access still needs a final check. |
+| Deployed delivery lifecycle and load                            | Not passed; intermittent timeouts under investigation.                            |
+| Deployed SSE and real Groq questions                            | Not yet recorded as verified.                                                     |
+
+Architecture, data model and trade-offs are in [ARCHITECTURE.md](ARCHITECTURE.md).
+Development AI assistance and runtime model/tool usage are recorded in [AI_USAGE.md](AI_USAGE.md).
+
+### Environment setup
+
+Copy `.env.example` to a local `.env`, fill `JWT_SECRET_BASE64` and, for real support calls, `GROQ_API_KEY`.
+The template contains only documented defaults/placeholders. Generate a signing key once with
+`openssl rand -base64 32` and keep it stable. The real `.env` is ignored by Git.
+
+Spring Boot does not automatically load `.env`. For a file you created and trust, export its values in your shell:
+
+```bash
+set -a
+. ./.env
+set +a
+docker compose up -d --wait postgres redis
+./mvnw spring-boot:run
+```
+
+On a hosting provider, configure deployment variables through its secrets/variables interface and use the deployed
+database/Redis addresses. Keep the evaluator hook enabled for the evaluation service. Do not use localhost URLs
+for databases in other containers/services.
+
+### Test access and actor tokens
+
+The evaluator contract uses JWTs, not a shared username/password login. With `EVAL_ENABLED=true`, call:
+
+```bash
+curl -sS -X POST https://tomato-l1vj.onrender.com/api/eval/actors \
+  -H 'Content-Type: application/json' \
+  -d '{"riders":2,"restaurants":1,"customers":1,"near":{"lat":28.6139,"lng":77.2090},"rider_capacity":2}'
+```
+
+Use each returned actor's token as `Authorization: Bearer <token>`, or paste it into Swagger's Authorize dialog
+without the Bearer prefix. Tokens expire; provision fresh actors when needed. Rider seed coordinates do not make
+the rider online, so post live locations before expecting dispatch. Admin access uses the separate operator-only
+provisioning command documented below; admin tokens and the signing key are not published as test credentials.
+
+### Before submitting the fixed links
+
+Verify `/docs`, evaluator provisioning, the full order/payment/dispatch lifecycle, real customer SSE tracking and
+both support questions through the public URL. Run the simulator against the public host and retain its report.
+Record subsequent successful cloud checks here without replacing failures with assumed passes. Keep dispatch
+and evaluator provisioning enabled for evaluation, retain the required mock webhook secret, and maintain the
+service through 31 January 2027. Free hosting does not guarantee uninterrupted availability. The submission form
+says links lock after submitting. Before declaring readiness, also complete public-repository, creation-date and
+secret-history checks; those are separate from the local test results above.
+
 ## Current implementation
 
 - Java 25, Spring Boot 4.2.1, Maven, PostgreSQL and Flyway.
@@ -21,7 +97,8 @@ Spring Boot backend for order dispatch and live tracking, built incrementally ag
 - OpenAPI JSON at `/v3/api-docs` and Swagger UI through `/docs`.
 - API simulator for 200 orders and 100 moving riders, with an opt-in real HTTP integration test.
 
-M1–M7 have local implementations. Deployment and evaluator verification remain.
+M1–M7 have local implementations. Render is deployed; end-to-end cloud verification remains incomplete as described
+above.
 
 ## Local setup
 
@@ -911,6 +988,80 @@ test unless `-Dsimulator.integration=true` is supplied.
 
 This is a repeatable API workload for G2. It drives location and status changes that tracking can expose, but does
 not subscribe to SSE or establish production throughput and latency guarantees.
+
+## Render Free deployment with Aiven
+
+API base URL: `https://tomato-l1vj.onrender.com`
+
+Interactive API documentation: `/docs`. OpenAPI JSON: `/v3/api-docs`.
+The API root requires authentication; a 401 from `/` does not indicate a failed deployment.
+
+The web service runs the existing API, PostgreSQL-backed dispatch worker and SSE gateway in one Docker
+container. Aiven Free PostgreSQL stores durable application data and queued dispatch jobs. Aiven Free Valkey
+provides the existing Redis GEO/location store. No additional Maven dependency is needed for deployment.
+
+### Deployment configuration
+
+1. Connect this repository to a Render **Web Service**, select Docker and the **Free** instance type.
+2. Select the branch containing the root `Dockerfile`; leave Root Directory and Docker Command empty.
+3. Set Health Check Path to `/v3/api-docs`.
+4. Add a Render Secret File named `aiven-pg-ca.pem`, containing the full downloaded Aiven PostgreSQL CA PEM.
+   It is mounted at `/etc/secrets/aiven-pg-ca.pem`; the Docker application runs as user 10001/group 1000
+   so it can read Render's runtime secret file.
+5. Set the following environment variables in Render and deploy:
+
+| Variable                         | Value                                                                                               |
+|----------------------------------|-----------------------------------------------------------------------------------------------------|
+| `SPRING_PROFILES_ACTIVE`         | `render`                                                                                            |
+| `DB_URL`                         | `jdbc:postgresql://HOST:PORT/DATABASE?sslmode=verify-full&sslrootcert=/etc/secrets/aiven-pg-ca.pem` |
+| `DB_USER`                        | Aiven PostgreSQL username                                                                           |
+| `DB_PASSWORD`                    | Aiven PostgreSQL password                                                                           |
+| `REDIS_URL`                      | Aiven Valkey URI with the `rediss://` scheme; preserve credentials and URI escaping                 |
+| `JWT_SECRET_BASE64`              | Stable Base64 signing key containing at least 32 random bytes                                       |
+| `EVAL_ENABLED`                   | `true` for evaluation                                                                               |
+| `PAYMENT_WEBHOOK_SECRET`         | `whsec_aiopen_r2_test`                                                                              |
+| `DISPATCH_WORKER_ENABLED`        | `true`                                                                                              |
+| `RIDER_LOCATION_CLEANUP_ENABLED` | `true`                                                                                              |
+| `ADMIN_BOOTSTRAP_ENABLED`        | `false`                                                                                             |
+| `GROQ_API_KEY`                   | Working provider key                                                                                |
+| `SUPPORT_AI_MODEL`               | Tested tool-capable model, e.g. `openai/gpt-oss-20b`                                                |
+
+Use the actual Aiven host, port and database. Render supplies `PORT`; the `render` Spring profile binds the
+server to it on `0.0.0.0`. That profile also enables Redis TLS and limits the SQL pool to five connections.
+The image caps Java heap at 256 MB, leaving room for JVM/native memory within the Free container.
+PostgreSQL uses CA and hostname verification. Aiven's current Valkey certificates use a public CA trusted
+by the standard Java trust store. Credentials belong in Render settings, never in source control.
+
+### Evaluation access and verification
+
+With `EVAL_ENABLED=true`, obtain fresh customer, restaurant and rider tokens from `POST /api/eval/actors`
+using the exact contract documented above. Use those Bearer tokens in `/docs` or API requests.
+The evaluator hook provisions test actors and must be restricted or disabled after evaluation.
+
+Run a small smoke test from a local checkout before the full simulator:
+
+```bash
+export PAYMENT_WEBHOOK_SECRET='whsec_aiopen_r2_test'
+python3 scripts/simulate.py --base-url https://tomato-l1vj.onrender.com --orders 4 --riders 2
+python3 scripts/simulate.py --base-url https://tomato-l1vj.onrender.com --orders 200 --riders 100
+```
+
+The simulator changes data in the target environment. It checks the order/payment/dispatch lifecycle;
+also verify SSE events and both support questions against the deployed service. The submission-status section above
+records actual cloud results and limitations. Local test results are not cloud benchmarks.
+
+### Free hosting availability
+
+Render Free can sleep after 15 minutes without inbound traffic and take about a minute to wake. Its 750
+monthly instance hours are shared across the workspace; January has 744 hours, so keep only this one Free
+web service running if it must cover the whole month. Track bandwidth/build usage as well.
+An optional external uptime monitor can check `/v3/api-docs` every five minutes and notify you of failures.
+Monitoring does not guarantee availability or evaluation throughput. Review Render and Aiven notices through
+31 January 2027. The databases here use Aiven's explicitly Free plans, rather than trial-funded paid plans.
+
+References: [Render Free limits](https://render.com/docs/free),
+[Render Docker secrets](https://render.com/docs/docker-secrets),
+[Aiven Valkey TLS](https://aiven.io/docs/products/valkey/howto/manage-ssl-connectivity).
 
 ## Admin provisioning
 
