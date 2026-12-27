@@ -35,3 +35,8 @@ build/
 ### Python simulator ###
 __pycache__/
 *.py[cod]
+
+### Local environment ###
+.env
+.env.*
+!.env.example
